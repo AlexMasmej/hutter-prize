@@ -23,3 +23,11 @@ Open a **Baseline reproduction** issue with the evidence. Pull requests improvin
 ## Prize submissions
 
 Research collaboration is open. Prize intake is pending an approved baseline, pinned environment and durable submission queue. Opening an issue or pull request does not enter the prize queue or establish priority. When intake opens, submissions must beat the standing official record at submission, reproduce all 1,000,000,000 original bytes and meet the benchmark resource and packaging rules. A tie does not qualify.
+
+## Publishing the PNP winner on Google Cloud
+
+The durable intake queue must adjudicate the first eligible submission in verification order. Once the baseline, environment, and official record at intake are pinned, its trusted service identity creates `pnp-awards/hutter-enwik9-v1/first-verified.json` with a generation-zero precondition in the project evidence bucket. It includes the signed machine `bundle`, its `policy`, the queue-authenticated numeric GitHub ID as a string in `authenticatedGithubId`, the winning submission digest in `firstVerifiedSubmissionId`, and the integer `recordBytesAtSubmission`. A contributor must never have write access to either award object.
+
+Deploy the Python Cloud Storage finalized-object handler `publish_verified_winner` with retries. Configure `HUTTER_POLICY_SHA256` from the approved policy independently of the event. Restrict the publisher identity to reading the decision and reading/creating the winner object. Deny replacement and deletion of either object by the application identities. The handler verifies the independently signed replays and coordinator acceptance, then atomically creates `winner.json`. Identical event retries are harmless. Conflicting winners fail.
+
+The production claim service requires the same policy digest and `HUTTER_GCP_PROVIDER`, the full workload identity provider audience. Bind the production Vercel project identity to read only the winner object. Before opening intake, exercise the complete queue-to-claim handoff with a separate test bucket and identities. Production never issues an award for a baseline replay.
