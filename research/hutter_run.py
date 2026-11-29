@@ -1,0 +1,183 @@
+"""Score pre-reviewed Linux compressors on an isolated verifier with an enforced disk budget."""
+import argparse
+import datetime
+import hashlib
+import json
+import math
+import os
+import platform
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import uuid
+from pathlib import Path
+
+from .hutter import CHECKS, CORPUS_SHA1, CORPUS_SIZE, score, validate_environment
+from .protocol import HUTTER_VERSION, canonical, digest, require, strict_load, validate_submission
+
+
+def runner_digest():
+    root = Path(__file__).resolve().parent
+    modules = ("hutter_run.py", "hutter.py", "protocol.py")
+    return digest({name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in modules})
+
+
+def regular(path):
+    require(stat.S_ISREG(path.lstat().st_mode) and path.stat().st_nlink == 1, "Expected a regular, nonlinked artifact")
+    return path
+
+
+def file_hash(path, max_bytes=CORPUS_SIZE):
+    require(regular(path).stat().st_size <= max_bytes, "Artifact exceeds size limit")
+    result = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            result.update(block)
+    return result.hexdigest()
+
+
+def compare_reconstruction(corpus, output, expected_size=CORPUS_SIZE, expected_sha1=CORPUS_SHA1):
+    regular(corpus)
+    regular(output)
+    require(corpus.stat().st_size == output.stat().st_size == expected_size, "Unexpected corpus or reconstruction length")
+    h1, h256 = hashlib.sha1(), hashlib.sha256()
+    with corpus.open("rb") as source, output.open("rb") as restored:
+        for block in iter(lambda: source.read(1024 * 1024), b""):
+            require(block == restored.read(len(block)), "Reconstruction differs from original bytes")
+            h1.update(block)
+            h256.update(block)
+    require(h1.hexdigest() == expected_sha1, "Incorrect reference corpus")
+    return h256.hexdigest()
+
+
+def bind(path, dest, readonly=True):
+    require("," not in str(path), "Unsupported mount path")
+    return ["--mount", f"type=bind,src={path.absolute()},dst={dest}" + (",readonly" if readonly else "")]
+
+
+def run_phase(env, cpu, work, mounts, program, options, log):
+    name = "rsi-hutter-" + uuid.uuid4().hex
+    args = ["docker", "run", "--rm", "--pull=never", "--log-driver=none", "--name", name,
+            "--platform=linux/amd64", "--runtime=runc", "--network=none", "--read-only", "--cap-drop=ALL",
+            "--security-opt=no-new-privileges", "--pids-limit=64", "--cpuset-cpus", str(cpu), "--cpus=1",
+            "--memory", str(env["memory_limit_bytes"]), "--memory-swap", str(env["memory_limit_bytes"]),
+            "--ipc=none", "--env", "NVIDIA_VISIBLE_DEVICES=void", "--user", f"{os.getuid()}:{os.getgid()}",
+            "--workdir", "/work", *bind(work, "/work", False)]
+    for path, dest in mounts:
+        args += bind(path, dest)
+    args += ["--entrypoint", program, "sha256:" + env["image_sha256"], *options]
+    limit = 70_000 * 3600 / env["geekbench5_single_core"]
+    start = time.monotonic()
+    try:
+        with log.open("xb") as stream:
+            proc = subprocess.run(args, stdout=stream, stderr=subprocess.STDOUT, timeout=math.ceil(limit))
+        elapsed = time.monotonic() - start
+        require(proc.returncode == 0 and elapsed < limit, "Isolated phase failed or exceeded its time allowance")
+        return elapsed
+    finally:
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=45)
+
+
+def command_profile(env, recipe):
+    if env.get("command_profile") == "cmix-enwik9-v1":
+        return ("cmix", ["-e","enwik9","enwik9.comp",*recipe["compress_options"]],
+                "archive9" if recipe["format"]=="self-extracting" else "archive9.bhm", "enwik9_uncompressed")
+    return ("comp9.exe", recipe["compress_options"], "archive9.exe" if recipe["format"]=="self-extracting" else "archive9.bhm", "data9")
+
+
+def signed_candidate(args):
+    require(platform.system() == "Linux" and platform.machine() == "x86_64" and os.getuid() != 0,
+            "Run with a nonroot account on a dedicated native Linux x86-64 verifier")
+    runner_sha256 = runner_digest()
+    sub = validate_submission(strict_load(args.submission))
+    require(sub["benchmark_version"] == HUTTER_VERSION, "Expected Hutter submission")
+    recipe = sub["recipe"]
+    env = validate_environment(strict_load(args.environment))
+    parent = strict_load(args.parent) if args.parent else None
+    if sub["kind"] == "baseline":
+        require(parent is None, "Baseline does not take a parent")
+    else:
+        require(parent and parent["id"] == sub["parent_id"] and parent["mission_id"] == sub["mission_id"]
+                and parent["benchmark_version"] == HUTTER_VERSION and parent["verification"]["environment_sha256"] == digest(env),
+                "Parent must be an accepted Hutter record in the same environment")
+        if sub["kind"] == "replication":
+            require(parent["verification"]["recipe_sha256"] == digest(recipe), "Must reproduce the exact parent recipe")
+    scratch = args.scratch.resolve(strict=True)
+    fs = os.statvfs(scratch)
+    require(fs.f_frsize * fs.f_blocks <= env["disk_limit_bytes"], "Use a dedicated filesystem no larger than the attested disk limit")
+    require(args.cpu >= 0, "Invalid CPU number")
+    corpus, comp, dec = args.corpus, args.compressor, args.decompressor
+    require(regular(corpus).stat().st_size == CORPUS_SIZE and file_hash(corpus) == env["dataset_sha256"],
+            "Input must match the operator-pinned enwik9 dataset before mounting")
+    require(file_hash(comp) == recipe["compressor_sha256"], "Compressor hash mismatch")
+    if recipe["format"] == "split" and recipe["compressor_sha256"] == recipe["decompressor_sha256"] and dec is None:
+        dec = comp
+    require((dec is not None) == (recipe["format"] == "split"), "Supply a separate decoder only for split archives")
+    if dec:
+        require(file_hash(dec) == recipe["decompressor_sha256"], "Decoder hash mismatch")
+    # The only persistent writable files visible to programs live on the size-bounded disk.
+    dest = args.out
+    dest.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix="hutter-", dir=scratch) as tmp:
+        root = Path(tmp)
+        enc, restore = root / "encode", root / "decode"
+        enc.mkdir()
+        restore.mkdir()
+        read_comp, read_dec = root / "comp9.exe", root / "decomp9.exe"
+        shutil.copyfile(comp, read_comp)
+        read_comp.chmod(0o555)
+        if dec:
+            shutil.copyfile(dec, read_dec)
+            read_dec.chmod(0o555)
+        cl, dl = root / "compression.log", root / "decompression.log"
+        exe, options, name, restored_name = command_profile(env, recipe)
+        comp_time = run_phase(env, args.cpu, enc, [(corpus, "/work/enwik9"), (read_comp, "/work/"+exe)],
+                              "/work/"+exe, options, cl)
+        archive = regular(enc / name)
+        require(file_hash(archive) == recipe["archive_sha256"], "Produced archive differs from submission")
+        archive.chmod(0o555)
+        mounts = [(archive, "/work/" + name)]
+        program = "/work/" + name
+        if dec:
+            program = "/work/decomp9.exe"
+            mounts.append((read_dec, program))
+        decomp_time = run_phase(env, args.cpu, restore, mounts, program, recipe["decompress_options"], dl)
+        recovered_digest = compare_reconstruction(corpus, restore / restored_name)
+        require(recovered_digest == env["dataset_sha256"], "Dataset differs from trusted policy")
+        measurement = {"input_bytes": CORPUS_SIZE, "input_sha1": CORPUS_SHA1, "input_sha256": recovered_digest,
+                       "output_bytes": CORPUS_SIZE, "output_sha256": recovered_digest, "byte_identical": True,
+                       "compressor_bytes": read_comp.stat().st_size, "decompressor_bytes": read_dec.stat().st_size if dec else 0,
+                       "archive_bytes": archive.stat().st_size, "archive_sha256": file_hash(archive), "compressor_sha256": file_hash(read_comp),
+                       "decompressor_sha256": file_hash(read_dec) if dec else None, "compress_seconds": comp_time, "decompress_seconds": decomp_time,
+                       "compression_log_sha256": file_hash(cl, 16*1024*1024), "decompression_log_sha256": file_hash(dl, 16*1024*1024)}
+        for path in (cl, dl):
+            # Keep logs as evidence without allowing unbounded host copies.
+            require(path.stat().st_size <= 16 * 1024 * 1024, "Run logs exceed publication size limit")
+            shutil.copyfile(path, dest / path.name)
+    observation = {"submission": sub, "environment": env, "measurement": measurement, "parent_total_bytes": parent["total_bytes"] if parent else None,
+                   "verified_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "review_checks": dict.fromkeys(sorted(CHECKS), False)}
+    (dest / "observation.json").write_bytes(canonical(observation))
+    (dest / "run.json").write_bytes(canonical({"submission_id":digest(sub),"run_id":uuid.uuid4().hex,"runner_sha256":runner_sha256,
+                                              "measurement_sha256":digest(measurement)}))
+    return score(recipe, measurement["compressor_bytes"], measurement["decompressor_bytes"], measurement["archive_bytes"])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("submission")
+    for key in ("environment", "scratch", "corpus", "compressor", "out"):
+        p.add_argument("--" + key, required=True, type=Path)
+    p.add_argument("--cpu", type=int, default=0)
+    p.add_argument("--decompressor", type=Path)
+    p.add_argument("--parent", type=Path)
+    try:
+        print(json.dumps({"total_bytes": signed_candidate(p.parse_args()), "status": "awaiting_independent_review"}))
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        raise SystemExit(str(exc)) from None
+
+
+if __name__ == "__main__":
+    main()
