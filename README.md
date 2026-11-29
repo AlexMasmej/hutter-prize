@@ -2,7 +2,7 @@
 
 A single **10,000,000 PNP** reward for the first verified submission to beat the standing Hutter Prize record on enwik9. Independent of the official cash prize. The July 2026 reference scores **100,424,672 bytes** including the compressor and self-extracting archive.
 
-[Challenge and opening status](https://pnp-hutter-bounty.vercel.app) · [Official benchmark and rules](https://www.hutter1.net/prize/) · [PNP rewards](https://pnp-research-rewards.vercel.app)
+[Challenge and opening status](https://hutterprize.com) · [Official benchmark and rules](https://www.hutter1.net/prize/) · [PNP rewards](https://pnp-research-rewards.vercel.app)
 
 ## Help verify the baseline
 
