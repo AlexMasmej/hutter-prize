@@ -39,7 +39,7 @@ blockdev --setro "$gold"
 mkdir -p /mnt/hutter-golden /opt/hutter/data
 mount -t ext4 -o ro,noload,nodev,nosuid,noexec "$gold" /mnt/hutter-golden
 gold_root=/mnt/hutter-golden/opt/rsi
-# Resolve a standard sha256sum manifest against its mounted source, including manifests made with absolute /opt/rsi paths.
+# The original manifest predates the corpus ZIP. Pin the original runtime and check the decompressed corpus independently.
 python3 - "$gold_root" <<'PYCODE'
 import hashlib, re, sys
 from pathlib import Path
@@ -54,11 +54,15 @@ for line in (gold / "inputs.sha256").read_text().splitlines():
         if str(path) in {"runtime.tar", "enwik9.zip"}:
             if str(path) in expected: raise ValueError("Duplicate golden input")
             expected[str(path)] = match[1].lower()
-for name in ("runtime.tar", "enwik9.zip"):
+runtime_sha = "4349940e3786da42a4a552fb385e29b303ae79eae55dc05addf87b5cba73b008"
+if expected.get("runtime.tar") != runtime_sha or (gold / "runtime.tar").stat().st_size != 6268928:
+    raise ValueError("Golden runtime identity differs from the independent reference")
+for name, checksum in expected.items():
     sha = hashlib.sha256()
     with (gold / name).open("rb") as source:
         for block in iter(lambda: source.read(1 << 20), b""): sha.update(block)
-    if sha.hexdigest() != expected.get(name): raise ValueError("Golden input digest mismatch: " + name)
+    if sha.hexdigest() != checksum: raise ValueError("Golden input digest mismatch: " + name)
+
 PYCODE
 progress source
 git init -q /opt/hutter/app
@@ -79,7 +83,7 @@ from research.hutter import CORPUS_SIZE
 from research.hutter_baseline import CORPUS_SHA256
 with zipfile.ZipFile(sys.argv[1]) as z:
     info = z.getinfo("enwik9")
-    assert info.file_size == CORPUS_SIZE
+    if info.file_size != CORPUS_SIZE: raise ValueError("Incorrect corpus member size")
     sha, count = hashlib.sha256(), 0
     with z.open(info) as src, open(sys.argv[2], "xb") as out:
         for block in iter(lambda: src.read(1 << 20), b""):
@@ -87,7 +91,7 @@ with zipfile.ZipFile(sys.argv[1]) as z:
             if count > CORPUS_SIZE: raise ValueError("Corpus size mismatch")
             out.write(block)
             sha.update(block)
-    assert count == CORPUS_SIZE and sha.hexdigest() == CORPUS_SHA256
+    if count != CORPUS_SIZE or sha.hexdigest() != CORPUS_SHA256: raise ValueError("Incorrect decompressed corpus digest")
 PY
 progress runtime
 image=$(docker import "$gold_root/runtime.tar" hutter-research-runtime:reference)
