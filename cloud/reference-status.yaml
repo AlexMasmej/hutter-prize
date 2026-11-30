@@ -7,6 +7,8 @@ main:
           - instance: ${sys.get_env("INSTANCE_ID")}
           - view: ${"projects/" + project + "/locations/global/buckets/_Default/views/" + sys.get_env("LOG_VIEW")}
           - url: ${"https://storage.googleapis.com/upload/storage/v1/b/" + sys.get_env("STATUS_BUCKET") + "/o"}
+          - started: ${sys.now()}
+          - workerFilter: ${"resource.labels.instance_id=\"" + instance + "\" AND textPayload:\"RSI_FULL_\""}
           - deadline: ${double(sys.get_env("STOP_EPOCH"))}
     - query:
         try:
@@ -17,10 +19,24 @@ main:
               type: OAuth2
             body:
               resourceNames: ${[view]}
-              filter: ${"resource.labels.instance_id=\"" + instance + "\" AND textPayload:\"RSI_FULL_\""}
+              filter: ${workerFilter + " AND NOT textPayload:\"RSI_FULL_HEARTBEAT\""}
               orderBy: timestamp asc
-              pageSize: 1000
+              pageSize: 32
           result: response
+        retry: ${http.default_retry}
+    - latest:
+        try:
+          call: http.post
+          args:
+            url: https://logging.googleapis.com/v2/entries:list
+            auth:
+              type: OAuth2
+            body:
+              resourceNames: ${[view]}
+              filter: ${workerFilter}
+              orderBy: timestamp desc
+              pageSize: 1
+          result: latestResponse
         retry: ${http.default_retry}
     - reset:
         assign:
@@ -31,6 +47,7 @@ main:
           - success: false
           - failed: false
           - last: null
+          - latestEntries: ${default(map.get(latestResponse.body, "entries"), [])}
           - score: null
     - parse:
         for:
@@ -40,7 +57,6 @@ main:
             - inspect:
                 assign:
                   - line: ${default(map.get(entry, "textPayload"), "")}
-                  - last: ${entry.timestamp}
                   - archive: ${archive or text.match_regex(line, "RSI_FULL_OUTPUT phase=encode seconds=[0-9]+ bytes=96996198 sha256=2d368eb6df0da26432e7c19718df96caabcd597afb52d9065d351054305e5c6e")}
                   - restored: ${restored or text.match_regex(line, "RSI_FULL_OUTPUT phase=decode seconds=[0-9]+ bytes=1000000000 sha256=159b85351e5f76e60cbe32e04c677847a9ecba3adc79addab6f4c6c7aa3744bc")}
                   - compared: ${compared or text.match_regex(line, "RSI_FULL_BYTE_COMPARISON_PASS counted_bytes=100424672")}
@@ -57,6 +73,11 @@ main:
                   - condition: ${text.match_regex(line, "phase=probe")}
                     assign:
                       - phase: checking_runtime
+    - last_event:
+        switch:
+          - condition: ${len(latestEntries) > 0}
+            assign:
+              - last: ${latestEntries[0].timestamp}
     - verdict:
         switch:
           - condition: ${archive and restored and compared and success and not failed}
@@ -66,7 +87,7 @@ main:
           - condition: ${failed or sys.now() >= deadline}
             assign:
               - phase: failed
-          - condition: ${last != null and sys.now() - time.parse(last) > 3600}
+          - condition: ${(last == null and sys.now() - started > 900) or (last != null and sys.now() - time.parse(last) > 3600)}
             assign:
               - phase: stalled
     - report:
