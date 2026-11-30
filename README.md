@@ -1,12 +1,12 @@
-# PNP Hutter Prize bounty
+# HUTTER enwik9 compression challenge
 
-A single **10,000,000 PNP** reward for the first verified submission to beat the standing Hutter Prize record on enwik9. Independent of the official cash prize. The July 2026 reference scores **100,424,672 bytes** including the compressor and self-extracting archive.
+The published July 2026 reference score is **100,424,672 bytes**, counting the compressor and self-extracting archive. The independent HUTTER research challenge publishes its current reward terms and submission status on [hutterprize.com](https://hutterprize.com).
 
 [Challenge and opening status](https://hutterprize.com) · [Official benchmark and rules](https://www.hutter1.net/prize/) · [PNP rewards](https://pnp-research-rewards.vercel.app)
 
-## Help verify the baseline
+## Automated reference run
 
-Start with the July fx2-cmix-T release from the official leaderboard. Document its source revision, build recipe and binary hashes. Reproduce the full compression and restoration on a clean, resource-limited machine. Preserve the execution logs and limits, identify the exact environment and publish an independently reviewable evidence manifest. The earlier Google Cloud verifier uses the same enwik9 benchmark. Its [technical protocol](https://recursiveswarm.tech/docs/research/HUTTER.md) describes packaging, options, machine limits and baseline reproduction. The token and progressive reward terms in that separate project apply only there.
+Google Cloud runs the published July fx2-cmix-T compressor on the one-billion-byte enwik9 file, runs the archive it produces in a separate environment, and compares the restored bytes with the original. The [live status](https://hutterprize.com/api/verification) reports the current phase, the worker’s last event and the measured score after a successful comparison. Contributors can work on compression improvements while the reference runs.
 
 The MIT-licensed replay implementation from RSI Research is included under `research/`. Use `python3 -m research.hutter_baseline prepare reference-inputs` to retrieve and verify the pinned July reference artifacts. Run `python3 -m research.hutter_baseline replay --help` for the isolated replay entry point.
 
@@ -18,7 +18,7 @@ python3 verify_baseline.py comp9.exe archive9.exe enwik9_uncompressed enwik9
 
 The script streams the files, checks the reference archive digest and original corpus identity, and compares the restored bytes. Its JSON reports the observed compressor hash for comparison with the reviewed build. A passing result alone cannot establish who executed the program, its provenance, runtime or resource usage.
 
-Open a **Baseline reproduction** issue with the evidence. Pull requests improving reproducibility, resource accounting or test coverage are welcome. Never include cloud credentials, private keys or private storage links. Do not run candidate code on a machine holding credentials.
+Independent reproductions can be shared in a **Baseline reproduction** issue. Pull requests improving reproducibility, resource accounting or test coverage are welcome. Never include cloud credentials, private keys or private storage links. Do not run candidate code on a machine holding credentials.
 
 ## Prize submissions
 
