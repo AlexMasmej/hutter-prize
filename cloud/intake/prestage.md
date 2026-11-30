@@ -4,7 +4,7 @@ The staging job checks open PRs against intake receipts from the private bucket.
 
 The immutable ticket is published last at `hutter/intake/v1/staging/v1/slots/01/ready.json` (then 02, etc.). It contains the complete receipt and the object name, generation, length and SHA-256 of every staged file. Consumers read the particular object generations in that ticket. A ticket is preliminary and conveys no score or prize eligibility.
 
-The initial deployment has three lifetime staging slots, shared across overlapping job executions. The worker controller can consume any ready ticket while another slot is awaiting artifacts. Its separate lifetime execution limit and single-worker concurrency limit govern compute use. Each distinct PR head and submission identity consumes one slot. There are at most three 15-minute staging attempts per slot. Each slot can fetch at most two 100 MiB executable blobs and one 1 GB source archive per attempt. Valid blobs are deduplicated by their digest. Storage permissions for this job allow writes only to the staging prefix. Provisioning and running measurement machines is a separate role.
+The configured slot limit is a lifetime cap, shared across all overlapping job executions. Each distinct PR head and submission identity consumes one slot. There are at most three 15-minute staging attempts per slot. Each slot can fetch at most two 100 MiB executable blobs and one 1 GB source archive per attempt. Valid blobs are deduplicated by their digest. Storage permissions for this job allow writes only to the staging prefix. Provisioning and running measurement machines is a separate role.
 
 ## Deployment
 
@@ -21,7 +21,7 @@ For each prefix use `resource.name.startsWith('projects/_/buckets/BUCKET/objects
 
 ```sh
 python3 cloud/intake/prestage_job.py "$INTAKE_BUCKET" "$STAGE_ACCOUNT" \
-  --image "$IMAGE" --max-stages 3 > /tmp/hutter-stage-job.json
+  --image "$IMAGE" --max-stages 2 > /tmp/hutter-stage-job.json
 gcloud run jobs replace /tmp/hutter-stage-job.json --region="$REGION" --project="$PROJECT"
 gcloud run jobs add-iam-policy-binding hutter-research-stage --region="$REGION" --project="$PROJECT" \
   --member="serviceAccount:$SCHEDULER_ACCOUNT" --role=roles/run.invoker
