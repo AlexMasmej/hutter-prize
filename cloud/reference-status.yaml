@@ -91,7 +91,7 @@ main:
               Content-Type: application/json
             auth:
               type: OAuth2
-            body: ${json.encode_to_string(snapshot)}
+            body: ${snapshot}
         retry: ${http.default_retry}
     - done:
         switch:
