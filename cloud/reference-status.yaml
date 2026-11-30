@@ -5,10 +5,13 @@ main:
         assign:
           - project: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
           - instance: ${sys.get_env("INSTANCE_ID")}
+          - runStart: ${time.format(time.parse(sys.get_env("RUN_START")))}
+          - bucket: ${sys.get_env("STATUS_BUCKET")}
           - view: ${"projects/" + project + "/locations/global/buckets/_Default/views/" + sys.get_env("LOG_VIEW")}
-          - url: ${"https://storage.googleapis.com/upload/storage/v1/b/" + sys.get_env("STATUS_BUCKET") + "/o"}
+          - url: ${"https://storage.googleapis.com/upload/storage/v1/b/" + bucket + "/o"}
+          - receiptName: ${"reference-runs/" + instance + "/" + runStart + ".json"}
           - started: ${sys.now()}
-          - workerFilter: ${"resource.labels.instance_id=\"" + instance + "\" AND textPayload:\"RSI_FULL_\""}
+          - workerFilter: ${"resource.labels.instance_id=\"" + instance + "\" AND timestamp >= \"" + runStart + "\" AND textPayload:\"RSI_FULL_\""}
           - deadline: ${double(sys.get_env("STOP_EPOCH"))}
     - query:
         try:
@@ -49,6 +52,7 @@ main:
           - last: null
           - latestEntries: ${default(map.get(latestResponse.body, "entries"), [])}
           - score: null
+          - observed: {}
     - parse:
         for:
           value: entry
@@ -57,11 +61,30 @@ main:
             - inspect:
                 assign:
                   - line: ${default(map.get(entry, "textPayload"), "")}
+                  - outputs: ${text.find_all_regex(line, "RSI_FULL_OUTPUT phase=(probe|encode|decode) seconds=[0-9]+ bytes=[0-9]{1,15} sha256=[0-9a-f]{64}")}
                   - archive: ${archive or text.match_regex(line, "RSI_FULL_OUTPUT phase=encode seconds=[0-9]+ bytes=96996198 sha256=2d368eb6df0da26432e7c19718df96caabcd597afb52d9065d351054305e5c6e")}
                   - restored: ${restored or text.match_regex(line, "RSI_FULL_OUTPUT phase=decode seconds=[0-9]+ bytes=1000000000 sha256=159b85351e5f76e60cbe32e04c677847a9ecba3adc79addab6f4c6c7aa3744bc")}
                   - compared: ${compared or text.match_regex(line, "RSI_FULL_BYTE_COMPARISON_PASS counted_bytes=100424672")}
-                  - success: ${success or text.match_regex(line, "RSI_FULL_END rc=0[^0-9]")}
+                  - success: ${success or text.match_regex(line, "RSI_FULL_END rc=0($|[[:space:]]|\\\\[rn])")}
                   - failed: ${failed or text.match_regex(line, "RSI_FULL_PHASE_FAILED|RSI_FULL_END rc=[1-9]")}
+            - record_output:
+                for:
+                  value: output
+                  in: ${outputs}
+                  steps:
+                    - measurement:
+                        assign:
+                          - fields: ${text.split(output.match, " ")}
+                          - outputPhase: ${text.split(fields[1], "=")[1]}
+                          - observed[outputPhase]:
+                              bytes: ${int(text.split(fields[3], "=")[1])}
+                              sha256: ${text.split(fields[4], "=")[1]}
+                              seconds: ${int(text.split(fields[2], "=")[1])}
+            - record_comparison:
+                switch:
+                  - condition: ${compared}
+                    assign:
+                      - observed.byteComparisonPassed: true
             - stage:
                 switch:
                   - condition: ${text.match_regex(line, "phase=decode")}
@@ -100,6 +123,62 @@ main:
               measuredBytes: ${score}
               lastWorkerEvent: ${last}
               checkedAt: ${time.format(sys.now())}
+    - terminal:
+        switch:
+          - condition: ${phase == "failed" or phase == "reproduced"}
+            steps:
+              - receipt:
+                  assign:
+                    - evidence:
+                        schemaVersion: 1
+                        kind: reference-replay
+                        benchmark: enwik9
+                        instanceId: ${instance}
+                        runStart: ${runStart}
+                        phase: ${phase}
+                        referenceBytes: 100424672
+                        measuredBytes: ${score}
+                        observed: ${observed}
+              - save_receipt:
+                  try:
+                    call: http.post
+                    args:
+                      url: ${url}
+                      query:
+                        uploadType: media
+                        name: ${receiptName}
+                        ifGenerationMatch: "0"
+                      headers:
+                        Content-Type: application/json
+                      auth:
+                        type: OAuth2
+                      body: ${evidence}
+                  retry: ${http.default_retry}
+                  except:
+                    as: e
+                    steps:
+                      - check_error:
+                          switch:
+                            - condition: ${map.get(e, "code") != 412}
+                              raise: ${e}
+                      - read_existing:
+                          try:
+                            call: http.get
+                            args:
+                              url: ${"https://storage.googleapis.com/storage/v1/b/" + bucket + "/o/" + text.url_encode(receiptName)}
+                              query:
+                                alt: media
+                              auth:
+                                type: OAuth2
+                            result: previous
+                          retry: ${http.default_retry}
+                      - check_existing:
+                          switch:
+                            - condition: ${json.encode_to_string(previous.body) != json.encode_to_string(evidence)}
+                              raise: "Conflicting terminal evidence already exists for this reference run"
+              - link_receipt:
+                  assign:
+                    - snapshot.terminalReceipt: ${"https://storage.googleapis.com/" + bucket + "/" + receiptName}
     - publish:
         try:
           call: http.post
