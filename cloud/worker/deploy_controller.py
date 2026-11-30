@@ -166,7 +166,7 @@ def iam():
     vms = [zones + "/instances/" + n for n in VMS]
     disks = [zones + "/disks/" + n for n in DISKS]
     # Only creation can be authorized project-wide. It cannot modify, attach or read an existing VM or disk.
-    bind(["projects", "add-iam-policy-binding", PROJECT], CONTROL, create)
+    project_binding(create, "HutterCreateSlotOrParent", "(" + parent + ") || (" + scope_names(vms + disks) + ")")
     existing = role("hutterWorkerExistingV1", [
         "compute.instances.get", "compute.instances.attachDisk", "compute.instances.detachDisk", "compute.instances.setLabels",
         "compute.instances.setMetadata", "compute.instances.setServiceAccount", "compute.instances.setTags",
@@ -224,7 +224,7 @@ def spec(revision, image_id, runtime, tmp):
     target = tmp / "job.json"
     doc = json.loads(body)
     # Use a valid user label (63-character limit) as reviewable provenance.
-    doc["metadata"]["labels"] = {"hutter-source": revision}
+    doc["metadata"]["labels"] = {"hutter-source": revision, "hutter-owner": "research-controller-v1"}
     target.write_text(json.dumps(doc))
     return target
 
@@ -248,7 +248,8 @@ def verify_execution():
     # A never-before-used identity can require several minutes for its bucket binding to propagate.
     for attempt in range(4):
         try:
-            execution = gc(["run", "jobs", "execute", JOB, "--region=" + REGION, "--wait", "--format=value(metadata.name)"])
+            execution = gc(["run", "jobs", "execute", JOB, "--region=" + REGION, "--wait",
+                            "--update-env-vars=HUTTER_READ_ONLY_PREFLIGHT=1", "--format=value(metadata.name)"])
             break
         except SystemExit:
             if attempt == 3:
@@ -267,15 +268,39 @@ def verify_execution():
                     result = json.loads(row.get("textPayload", ""))
                 except ValueError:
                     continue
-            if isinstance(result, dict) and result.get("lifetimeSlotCap") == 1 and result.get("state"):
+            if isinstance(result, dict) and result.get("lifetimeSlotCap") == 1 and result.get("preflight") == "read-only" and result.get("state"):
                 print(json.dumps({"verifiedExecution": execution, "actualControllerState": result["state"]}), flush=True)
                 return
         time.sleep(5)
     raise SystemExit("Execution succeeded; controller state has not appeared in Cloud Logging for " + execution)
 
 
+def previous_targets():
+    job = gc(["run", "jobs", "describe", JOB, "--region=" + REGION], allow_missing=True, parse=True)
+    if job is not None:
+        labels = job.get("metadata", {}).get("labels", job.get("labels", {}))
+        template = job.get("spec", {}).get("template", {}).get("spec", {}).get("template", {}).get("spec", {})
+        v2 = job.get("template", {}).get("template", {})
+        principal = template.get("serviceAccountName", v2.get("serviceAccount"))
+        require(labels.get("hutter-owner") == "research-controller-v1"
+                and re.fullmatch("[0-9a-f]{40}", labels.get("hutter-source", ""))
+                and principal == email(CONTROL), "Existing Run Job has a different owner or runtime identity")
+    scheduler = gc(["scheduler", "jobs", "describe", JOB, "--location=" + REGION], allow_missing=True, parse=True)
+    uri = f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/jobs/{JOB}:run"
+    if scheduler is not None:
+        require(scheduler.get("description") == OWNER and scheduler["httpTarget"].get("uri") == uri
+                and scheduler["httpTarget"].get("httpMethod") == "POST"
+                and scheduler["httpTarget"].get("oauthToken", {}).get("serviceAccountEmail") == email(TRIGGER),
+                "Existing Scheduler job has a different owner, target or principal")
+    return scheduler, uri
+
+
 def deploy(args):
     require(args.revision and args.image_id, "deploy requires --revision and --image-id")
+    old, uri = previous_targets()
+    if old and old.get("state") == "PAUSED":
+        print("Managed scheduler is paused. Deployment made no changes.")
+        return
     runtime = args.runtime_image or deployed_runtime()
     frozen = gc(["compute", "images", "describe", IMAGE], parse=True)
     require(frozen["status"] == "READY" and str(frozen["id"]) == args.image_id and int(frozen["diskSizeGb"]) <= 24,
@@ -287,17 +312,10 @@ def deploy(args):
         gc(["run", "jobs", "replace", str(path), "--region=" + REGION])
         bind(["run", "jobs", "add-iam-policy-binding", JOB], TRIGGER, "roles/run.invoker", extra=["--region=" + REGION])
         verify_execution()
-        uri = f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/jobs/{JOB}:run"
         where = ["--location=" + REGION]
-        old = gc(["scheduler", "jobs", "describe", JOB, *where], allow_missing=True, parse=True)
-        if old:
-            require(old["httpTarget"]["uri"] == uri and old["httpTarget"].get("oauthToken", {}).get("serviceAccountEmail") == email(TRIGGER),
-                    "Scheduler name belongs to a different target")
         gc(["scheduler", "jobs", "update" if old else "create", "http", JOB, *where,
-            "--schedule=*/10 * * * *", "--time-zone=Etc/UTC", "--http-method=POST", "--uri=" + uri,
+            "--description=" + OWNER, "--schedule=*/10 * * * *", "--time-zone=Etc/UTC", "--http-method=POST", "--uri=" + uri,
             "--oauth-service-account-email=" + email(TRIGGER)])
-        if old and old.get("state") == "PAUSED":
-            gc(["scheduler", "jobs", "resume", JOB, *where])
         print("Deployed", JOB, args.revision, "with numeric worker image", args.image_id)
 
 

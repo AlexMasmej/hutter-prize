@@ -134,6 +134,17 @@ class ControllerTests(TestCase):
         with self.assertRaisesRegex(ValueError, "prepared stage"):
             c.result_score(self.ticket, self.sha, "0"*64, encode(score))
 
+    def test_first_execution_validates_read_only_access(self):
+        cloud = Mock()
+        cloud.log_resource = "projects/example/locations/us-east1/buckets/hutter-trial-serial/views/_AllLogs"
+        self.assertEqual(c.preflight(self.store, cloud), {"state": "idle", "preflight": "read-only", "lifetimeSlotCap": 1})
+        cloud.checked_image.assert_called_once()
+        self.assertEqual([call.args[0] for call in cloud.checked_network.call_args_list], ["prepare", "measure"])
+        self.assertEqual(cloud.get.call_count, 5)
+        self.assertEqual(cloud.api.call_args.args[1]["resourceNames"], [cloud.log_resource])
+        cloud.insert.assert_not_called()
+        cloud.detach.assert_not_called()
+
     def test_provider_serial_log_line_endings_and_restricted_view(self):
         cloud = c.Compute(self.store, *self.params, firewall="hutter-trial-isolated-egress",
                           log_view="projects/example-project/locations/us-east1/buckets/hutter-trial-serial/views/_AllLogs")

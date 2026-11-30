@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import subprocess
 import tempfile
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 import zipfile
@@ -71,3 +72,33 @@ class DeploymentTests(TestCase):
             self.assertIn('="' + vm + '"', sink_filter)
         self.assertIn('log_id("serialconsole.googleapis.com/serial_port_1_output")', sink_filter)
         self.assertEqual(grant.call_args.args, ("roles/logging.viewAccessor", "HutterSlotSerialView", f'resource.name == "{deploy.VIEW}"'))
+
+    def test_existing_targets_and_paused_schedule(self):
+        bad = {"metadata": {"labels": {"hutter-owner": "someone-else"}}}
+        with patch.object(deploy, "gc", return_value=bad), self.assertRaisesRegex(SystemExit, "different owner"):
+            deploy.previous_targets()
+        job = {"metadata": {"labels": {"hutter-owner": "research-controller-v1", "hutter-source": "a" * 40}},
+               "spec": {"template": {"spec": {"template": {"spec": {"serviceAccountName": deploy.email(deploy.CONTROL)}}}}}}
+        uri = f"https://run.googleapis.com/v2/projects/{deploy.PROJECT}/locations/{deploy.REGION}/jobs/{deploy.JOB}:run"
+        scheduler = {"description": deploy.OWNER, "state": "PAUSED", "httpTarget": {
+            "uri": uri, "httpMethod": "POST", "oauthToken": {"serviceAccountEmail": deploy.email(deploy.TRIGGER)}}}
+        with patch.object(deploy, "gc", side_effect=[job, scheduler]) as calls:
+            deploy.deploy(SimpleNamespace(revision="a"*40, image_id="123"))
+        self.assertEqual(calls.call_count, 2)
+        self.assertTrue(all("describe" in c.args[0] for c in calls.call_args_list))
+        with patch.object(deploy, "gc", side_effect=[job, dict(scheduler, description="other")]), self.assertRaisesRegex(SystemExit, "Scheduler"):
+            deploy.previous_targets()
+
+    def test_full_offline_plan_and_digest(self):
+        root = Path(deploy.__file__).resolve().parents[2]
+        rev = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "review"
+            args = SimpleNamespace(revision=rev, image_id="123", runtime_image="python@sha256:"+"b"*64, out=out)
+            deploy.review(args)
+            report = json.loads((out / "infrastructure.json").read_text())
+            self.assertEqual(report["runnerSha256"], deploy.BAKED_RUNNER)
+            self.assertEqual(report["lifetimeSlotCap"], 1)
+            self.assertTrue((out / "cloud-run-job.json").is_file())
+            self.assertTrue(any("hutterWorkerCreateV1" in " ".join(cmd) for cmd in report["createOrBindOnDeployment"]))
+            self.assertTrue(all(cmd[0] == "gcloud" for cmd in report["createOrBindOnDeployment"]))

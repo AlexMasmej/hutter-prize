@@ -194,6 +194,23 @@ def result_score(ticket, sha, stage, encoded):
     return out
 
 
+def preflight(store, cloud):
+    """Check actual read-side IAM from the deployed identity without allocating or starting resources."""
+    ticket = store.get(QUEUE)
+    store.get(PREFIX + "outcome.json")
+    cloud.checked_image()
+    cloud.checked_network("prepare")
+    cloud.checked_network("measure")
+    cloud.get("disks", DATA)
+    for name in NAMES.values():
+        cloud.get("instances", name)
+        cloud.get("disks", name + "-boot")
+    cloud.api("https://logging.googleapis.com/v2/entries:list", {
+        "resourceNames": [cloud.log_resource], "pageSize": 1,
+        "filter": 'resource.type="gce_instance" AND log_id("serialconsole.googleapis.com/serial_port_1_output")'})
+    return {"state": "idle" if ticket is None else "queued", "preflight": "read-only", "lifetimeSlotCap": 1}
+
+
 def tick(store, cloud, check_live=prestage.check_live, now=None):
     ticket = store.get(QUEUE)
     if ticket is None:
@@ -293,4 +310,7 @@ if __name__ == "__main__":
     store = prestage.Store(env["HUTTER_INTAKE_BUCKET"])
     cloud = Compute(store, env["HUTTER_PROJECT"], env["HUTTER_IMAGE"], env["HUTTER_IMAGE_ID"], env["HUTTER_PREP_SA"], env["HUTTER_SUBNET"],
                     env.get("HUTTER_FIREWALL", "hutter-trial-offline-egress"), env.get("HUTTER_LOG_VIEW"))
-    print(json.dumps({"state": tick(store, cloud), "lifetimeSlotCap": 1}))
+    if env.get("HUTTER_READ_ONLY_PREFLIGHT") == "1":
+        print(json.dumps(preflight(store, cloud)))
+    else:
+        print(json.dumps({"state": tick(store, cloud), "lifetimeSlotCap": 1}))

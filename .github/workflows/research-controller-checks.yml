@@ -29,6 +29,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          sha256sum cloud/worker/deploy_controller.py
           python3 -m py_compile cloud/worker/{controller,controller_job,deploy_controller}.py
           python3 -m unittest -v cloud.worker.test_deploy_controller cloud.worker.test_controller cloud.worker.test_guest \
             cloud.intake.test_candidate cloud.intake.test_collector cloud.intake.test_prestage cloud.intake.test_research_trial
