@@ -66,24 +66,22 @@ The Cloud Run controller reserves one trusted queue ticket, checks the current G
 
 The controller rechecks the PR and starts a disposable measurement VM with no service account and no external IP. It supplies the expected stage digest independently. The guest binds a read-only corpus and verified inputs into credential-free, network-disabled containers, runs as a nonroot UID, and checks the reconstructed corpus byte for byte. The serial channel carries only the trusted result object with `eligibleForPrize: false` or a bounded failure marker. Candidate stdout/stderr stay on the worker disk. The controller copies the validated research result to its generation-protected Cloud Storage ledger.
 
-## Schedule reconciliation
+## Deploy the isolated controller
 
-Enable Private Google Access on the prep subnet, and add the isolated measurement tag's VPC egress deny. Use a dedicated prep service account with only object-read access to `hutter/intake/v1/staging/v1/`. The controller gets staging ticket read, worker-ledger object read/create, selected Compute instance/disk/image/network permissions, serial Cloud Logging read, and `iam.serviceAccounts.actAs` on the prep account alone. Use a separate scheduler identity with only Run Invoker on this job.
+From a trusted checkout in Cloud Shell, provision the dedicated network before launching the smoke VM. The smoke and measurement VMs use `hutter-trial-private` in `us-east1` with tag `hutter-trial-offline`, gVNIC, and no external address.
 
 ```sh
-REGION=us-east1
-gcloud compute networks subnets update "$SUBNET" --region="$REGION" --enable-private-ip-google-access
-gcloud compute firewall-rules create hutter-trial-offline-egress --network="$NETWORK" \
-  --direction=EGRESS --priority=0 --action=DENY --rules=all --destination-ranges=0.0.0.0/0 \
-  --target-tags=hutter-trial-offline
-IMAGE_ID=$(gcloud compute images describe "$IMAGE" --format='value(id)')
-python3 -m cloud.worker.controller_job "$PROJECT" "$BUCKET" "$CONTROLLER_SA" "$PREP_SA" "$IMAGE" "$IMAGE_ID" \
-  --image "$PYTHON_IMAGE_BY_DIGEST" --subnet "$SUBNET" > /tmp/hutter-research-controller.json
-gcloud run jobs replace /tmp/hutter-research-controller.json --region="$REGION" --project="$PROJECT"
-gcloud run jobs execute hutter-research-controller --region="$REGION" --project="$PROJECT" --wait
-gcloud scheduler jobs create http hutter-research-controller --location="$REGION" --project="$PROJECT" \
-  --schedule='*/10 * * * *' --http-method=POST --oauth-service-account-email="$SCHEDULER_SA" \
-  --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/hutter-research-controller:run"
+python3 cloud/worker/deploy_controller.py network
 ```
 
-An empty queue yields `idle` without provisioning disks or VMs. The first lifetime slot uses at most one active VM, capped at one hour of prep and 96 hours of measurement. A successful, failed, or superseded terminal record consumes the slot. The 8 GiB handoff and 24/100 GiB boot disks remain available for evidence and incur storage charges until removed. A further lifetime slot requires a deliberate budget change.
+After the baked image is READY and the smoke run has passed, supply its independently verified numeric image ID and the full reviewed controller commit. The installer reads the pinned Python runtime from the deployed staging job in `us-east4`. An explicit `--runtime-image` accepts a digest-qualified replacement. The code embedded in the Cloud Run job comes from Git objects for the specified commit. The installer verifies its shared verifier code against the revision inside the GCE image.
+
+```sh
+REV=$(git rev-parse HEAD)
+python3 -m unittest cloud.worker.test_controller
+python3 cloud/worker/deploy_controller.py deploy --revision "$REV" --image-id "$IMAGE_ID"
+```
+
+The installer creates dedicated runtime identities and a private IPv4 VPC with Private Google Access. A priority-zero firewall rule denies measurement egress. The controller can use one frozen image, one subnet, and the prep account. Existing VM and disk permissions are conditioned on the two VM names and three disks in the trial. It can create VMs and disks in the project. That creation authority remains a project-level financial capability. The controller receives a log view restricted by a sink to serial records of the two trial VMs, read access to the ticket and slot state, and create-only publication to the slot ledger. Its scheduling identity can invoke this job. The evidence bucket must use uniform bucket-level access.
+
+A successful installation prints the execution ID and actual state from Cloud Logging, then enables ten-minute reconciliation. An empty queue yields `idle` without allocating compute or disks. Slot 01 allows up to one hour of preparation and 96 hours of measurement. The 10 GiB handoff disk and 24/100 GiB boot disks remain available for evidence and incur storage charges until removed. Each Hyperdisk uses 3,000 provisioned IOPS and 140 MiB/s. The terminal record cannot be overwritten by the controller.
