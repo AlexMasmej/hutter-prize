@@ -62,4 +62,4 @@ Sizes: `comp9` 3090411, `archive9` 96174571. `file`: `ELF 64-bit LSB executable,
 
 `archive9` was hashed and left in `/tmp/hutter-t2/`. It is not in this repository. The worker has to regenerate it and compare `8073256d6098491af886961a1d0d0885e73f6690a326910227154728234c427a`. Corpus identity expected by upstream and by this repo is SHA-256 `159b85351e5f76e60cbe32e04c677847a9ecba3adc79addab6f4c6c7aa3744bc`, 1,000,000,000 bytes.
 
-The `commit` field in `submissions/artsabintsev.json` is the commit that contains `artifacts/a7846ecc41e6a09b865eb3b741de39b8911a90c111c32699cb785cf2cda7e7cd` and `candidates/fx2-cmix-t2/`. The manifest commit is a descendant of that commit.
+The `commit` field in `submissions/artsabintsev.json` is `3d1b934e2dec002286aa3626d33e3805a7e93919`, the commit that contains `artifacts/a7846ecc41e6a09b865eb3b741de39b8911a90c111c32699cb785cf2cda7e7cd` and `candidates/fx2-cmix-t2/`. The manifest commit is a descendant of that commit.
