@@ -34,6 +34,12 @@ class DeploymentTests(TestCase):
             self.assertNotIn("cloudresourcemanager.googleapis.com/Project", condition)
         self.assertEqual(deploy.VMS, ["hutter-trial-01-prep", "hutter-trial-01-run"])
         self.assertEqual(len(deploy.DISKS), 3)
+        self.assertEqual(roles["hutterWorkerSubnetV1"], {"compute.subnetworks.get", "compute.subnetworks.use"})
+        subnet, = [row for row in bindings if "add-iam-policy-binding" in row and deploy.SUBNET in row]
+        self.assertEqual(subnet[1:6], ("compute", "networks", "subnets", "add-iam-policy-binding", deploy.SUBNET))
+        self.assertIn("--region=" + deploy.REGION, subnet)
+        self.assertFalse(any(arg.startswith("--condition") for arg in subnet))
+        self.assertFalse(any("compute.subnetworks.use" in perms for key, perms in roles.items() if key != "hutterWorkerSubnetV1"))
 
     def test_cloud_run_job_is_pinned_to_reviewed_git_objects(self):
         root = Path(deploy.__file__).resolve().parents[2]
@@ -102,3 +108,40 @@ class DeploymentTests(TestCase):
             self.assertTrue((out / "cloud-run-job.json").is_file())
             self.assertTrue(any("hutterWorkerCreateV1" in " ".join(cmd) for cmd in report["createOrBindOnDeployment"]))
             self.assertTrue(all(cmd[0] == "gcloud" for cmd in report["createOrBindOnDeployment"]))
+
+    def test_describe_recognizes_only_matching_gcloud_missing_errors(self):
+        role = "hutterWorkerCreateV1"
+        suffix = " This command is authenticated as operator@example.test which is the active account specified by the [core/account] property."
+        probes = [
+            (["run", "jobs", "describe", deploy.JOB, "--region=" + deploy.REGION],
+             f"Cannot find job [{deploy.JOB}]."),
+            (["scheduler", "jobs", "describe", deploy.JOB, "--location=" + deploy.REGION], "NOT_FOUND: Job not found."),
+            (["iam", "service-accounts", "describe", deploy.email(deploy.CONTROL)], "NOT_FOUND: Unknown service account."),
+            (["iam", "roles", "describe", role], f"NOT_FOUND: The role named projects/{deploy.PROJECT}/roles/{role} was not found."),
+            (["logging", "buckets", "describe", deploy.LOG_BUCKET, "--location=" + deploy.REGION],
+             f"NOT_FOUND: Bucket `{deploy.LOG_BUCKET}` in location `{deploy.REGION}` does not exist."),
+            (["logging", "sinks", "describe", deploy.SINK], f"NOT_FOUND: projects/{deploy.PROJECT}/sinks/{deploy.SINK} does not exist."),
+            (["compute", "networks", "describe", deploy.NETWORK],
+             f"Could not fetch resource:\n - The resource 'projects/{deploy.PROJECT}/global/networks/{deploy.NETWORK}' was not found"),
+        ]
+        for args, message in probes:
+            with self.subTest(args=args):
+                prefix = "ERROR: (gcloud." + ".".join(args[:args.index("describe") + 1]) + ") "
+                for tail in ("", suffix, suffix[:-1]):
+                    response = subprocess.CompletedProcess([], 1, "", prefix + message + tail)
+                    with patch.object(subprocess, "run", return_value=response):
+                        self.assertIsNone(deploy.gc(args, allow_missing=True, parse=True))
+                self.assertFalse(deploy.missing_resource(args, prefix + "PERMISSION_DENIED: " + message))
+                self.assertFalse(deploy.missing_resource(args, "ERROR: (gcloud.other.describe) " + message))
+                self.assertFalse(deploy.missing_resource(args, prefix + message + " Extra diagnostic."))
+
+    def test_permission_or_wrong_resource_does_not_become_create_authority(self):
+        args = ["run", "jobs", "describe", deploy.JOB, "--region=" + deploy.REGION]
+        prefix = "ERROR: (gcloud.run.jobs.describe) "
+        for message in ("Cannot find job [unrelated].", "NOT_FOUND: Project not found.",
+                        "PERMISSION_DENIED: Resource does not exist or permission was denied."):
+            with self.subTest(message=message), patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 1, "", prefix + message)) as run:
+                with self.assertRaises(SystemExit):
+                    deploy.gc(args, allow_missing=True, parse=True)
+                run.assert_called_once()
+        self.assertFalse(deploy.missing_resource([*args[:-1], "--region=us-west1"], prefix + f"Cannot find job [{deploy.JOB}]."))

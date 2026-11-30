@@ -43,6 +43,50 @@ def require(test, msg):
         raise SystemExit(msg)
 
 
+def missing_resource(args, stderr):
+    """Only recognize a describe error for the named resource in the requested parent."""
+    if "describe" not in args:
+        return False
+    index = args.index("describe")
+    if index + 1 >= len(args):
+        return False
+    group, name, flags = tuple(args[:index]), args[index + 1], args[index + 2:]
+    prefix = "ERROR: (gcloud." + ".".join((*group, "describe")) + ") "
+    message = stderr.strip()
+    if not message.startswith(prefix):
+        return False
+    message = message[len(prefix):]
+    # gcloud may append the active-account annotation to API errors. Do not strip diagnostic errors.
+    message = re.sub(r"\s+This command is authenticated as [^\s]+ which is the active account specified "
+                     r"by the \[core/account\] property\.?\Z", "", message)
+    if group == ("run", "jobs"):
+        regional_job = (name == JOB and flags == ["--region=" + REGION]) or (
+            name in ("hutter-research-stage", "hutter-candidate-intake") and flags == ["--region=us-east4"])
+        return regional_job and message == f"Cannot find job [{name}]."
+    if group == ("scheduler", "jobs"):
+        return (name == JOB and flags == ["--location=" + REGION] and message == "NOT_FOUND: Job not found.")
+    if group == ("iam", "service-accounts"):
+        return not flags and name in (email(PREP), email(CONTROL)) and message == "NOT_FOUND: Unknown service account."
+    if group == ("iam", "roles"):
+        return not flags and message == f"NOT_FOUND: The role named projects/{PROJECT}/roles/{name} was not found."
+    if group == ("logging", "buckets"):
+        return (name == LOG_BUCKET and flags == ["--location=" + REGION]
+                and message == f"NOT_FOUND: Bucket `{name}` in location `{REGION}` does not exist.")
+    if group == ("logging", "sinks"):
+        return not flags and name == SINK and message == f"NOT_FOUND: projects/{PROJECT}/sinks/{name} does not exist."
+    compute = {
+        ("compute", "networks"): (NETWORK, [], f"global/networks/{NETWORK}"),
+        ("compute", "networks", "subnets"): (SUBNET, ["--region=" + REGION], f"regions/{REGION}/subnetworks/{SUBNET}"),
+        ("compute", "firewall-rules"): (FIREWALL, [], f"global/firewalls/{FIREWALL}"),
+    }
+    if group in compute:
+        target, required_flags, path = compute[group]
+        detail = f"The resource 'projects/{PROJECT}/{path}' was not found"
+        return (name == target and flags == required_flags
+                and message in (f"Could not fetch resource:\n - {detail}", f"NOT_FOUND: {detail}", f"NOT_FOUND: {detail}."))
+    return False
+
+
 def gc(args, *, allow_missing=False, parse=False):
     cmd = ["gcloud", *args, "--project=" + PROJECT, "--quiet"]
     if parse:
@@ -56,17 +100,18 @@ def gc(args, *, allow_missing=False, parse=False):
         process = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if not process.returncode:
             break
-        if allow_missing and re.search(r"NOT_FOUND|not found|could not be found|does not exist", process.stderr, re.I):
+        absent = missing_resource(args, process.stderr)
+        if allow_missing and absent:
             return None
-        retryable = re.search(r"etag|concurrent policy|ABORTED|rate.limit|temporarily unavailable|not yet propagated|"
+        if allow_missing and re.search(r"PERMISSION_DENIED|UNAUTHENTICATED|HTTPError (401|403)", process.stderr, re.I):
+            break
+        retryable = absent or re.search(r"etag|concurrent policy|ABORTED|rate.limit|temporarily unavailable|not yet propagated|"
                               r"service account.*(does not exist|not found)|role.*(does not exist|not found)|"
                               r"PERMISSION_DENIED|Permission.*denied", process.stderr, re.I)
         if not retryable or attempt == 6:
             break
         time.sleep(min(8 * 2**attempt, 50))
     if process.returncode:
-        if allow_missing and re.search(r"NOT_FOUND|not found|could not be found|does not exist", process.stderr, re.I):
-            return None
         raise SystemExit(process.stderr.strip() or "gcloud request failed")
     return json.loads(process.stdout) if parse else process.stdout.strip()
 
@@ -135,7 +180,7 @@ def bind(target, principal, role_name, title=None, expression=None, extra=()):
 
 
 def scope_names(names):
-    return "resource.name in " + json.dumps(names, separators=(",", ":"))
+    return " || ".join("resource.name == " + json.dumps(name) for name in names)
 
 
 def project_binding(name, title, expression):
@@ -177,11 +222,13 @@ def iam():
     insert_fields = role("hutterWorkerInsertFieldsV1", ["compute.instances.setLabels", "compute.instances.setMetadata",
                        "compute.instances.setServiceAccount", "compute.instances.setTags", "compute.disks.setLabels"])
     project_binding(insert_fields, "HutterInsertOnParent", parent)
-    use = role("hutterWorkerInputsV1", ["compute.images.get", "compute.images.useReadOnly", "compute.subnetworks.get",
-                                      "compute.subnetworks.use", "compute.firewalls.get"])
+    use = role("hutterWorkerImageFirewallV1", ["compute.images.get", "compute.images.useReadOnly", "compute.firewalls.get"])
     base = "projects/" + PROJECT
-    project_binding(use, "HutterFixedInfrastructure", scope_names([base + "/global/images/" + IMAGE,
-        base + "/regions/" + REGION + "/subnetworks/" + SUBNET, base + "/global/firewalls/" + FIREWALL]))
+    project_binding(use, "HutterFixedInfrastructure", scope_names([base + "/global/images/" + IMAGE, base + "/global/firewalls/" + FIREWALL]))
+    # Subnets have resource-level IAM. They don't supply resource.name for a project-level CEL binding.
+    subnet_role = role("hutterWorkerSubnetV1", ["compute.subnetworks.get", "compute.subnetworks.use"])
+    gc(["compute", "networks", "subnets", "add-iam-policy-binding", SUBNET, "--region=" + REGION,
+        "--member=" + member(CONTROL), "--role=" + subnet_role])
     bind(["iam", "service-accounts", "add-iam-policy-binding", email(PREP)], CONTROL, "roles/iam.serviceAccountUser")
     gets = role("hutterWorkerGetObjectV1", ["storage.objects.get"])
     creates = role("hutterWorkerCreateObjectV1", ["storage.objects.create"])
