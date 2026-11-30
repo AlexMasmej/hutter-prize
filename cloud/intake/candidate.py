@@ -17,14 +17,19 @@ from research.protocol import HUTTER_MISSION, HUTTER_VERSION, canonical, digest,
 from research.verify import verify_bundle
 
 
-def verified_inputs(row, policy, parent_bundle, trusted_policy):
-    require(digest(policy) == trusted_policy and "machine_attestation" in policy, "Unapproved machine policy")
+def received_submission(row):
     require(row["repository"] == REPO and row["version"] == 1 and row["status"] == "received",
             "Expected a successful project intake receipt")
     sub = validate_submission(row["submission"])
     require(sub["mission_id"] == HUTTER_MISSION and sub["benchmark_version"] == HUTTER_VERSION
             and sub["kind"] in ("improvement", "replication") and digest(sub) == row["submissionId"]
             and sub["github_id"] == row["githubId"], "Candidate identity mismatch")
+    return sub
+
+
+def verified_inputs(row, policy, parent_bundle, trusted_policy):
+    require(digest(policy) == trusted_policy and "machine_attestation" in policy, "Unapproved machine policy")
+    sub = received_submission(row)
     validate_trust(policy, sub)
     parent = verify_bundle(parent_bundle, policy)
     require(parent["mission_id"] == HUTTER_MISSION and parent["benchmark_version"] == HUTTER_VERSION
@@ -62,13 +67,18 @@ def download(url, path, maximum, expected=None):
 def stage(args):
     row, policy, bundle = (strict_load(p) for p in (args.receipt, args.policy, args.parent_bundle))
     sub, parent = verified_inputs(row, policy, bundle, args.policy_sha256)
+    stamp = {"receipt": digest(row), "policy": args.policy_sha256, "parent": parent["id"]}
+    return stage_files(args.out, row, sub, stamp, {"policy": policy, "parent-bundle": bundle},
+                       min(parent["total_bytes"], CORPUS_SIZE))
+
+
+def stage_files(out, row, sub, stamp, metadata, max_artifact_bytes):
     current_revision(row, github)
     repo = row["sourceRepository"]
     require(re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}", repo)
             and repo.split("/")[1] not in (".", ".."), "Invalid GitHub source repository")
-    stamp = {"receipt": digest(row), "policy": args.policy_sha256, "parent": parent["id"]}
-    args.out.mkdir(parents=True, exist_ok=True)
-    destination = args.out / row["submissionId"] / digest(stamp)
+    out.mkdir(parents=True, exist_ok=True)
+    destination = out / row["submissionId"] / digest(stamp)
     destination.parent.mkdir(exist_ok=True)
     if destination.exists():
         require(strict_load(destination / "stage.json")["inputs"] == stamp, "Existing stage differs")
@@ -76,13 +86,13 @@ def stage(args):
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         directory = Path(tmp) / "stage"
         directory.mkdir(mode=0o700)
-        for name, data in (("receipt", row), ("policy", policy), ("parent-bundle", bundle)):
+        for name, data in {"receipt": row, **metadata}.items():
             (directory / (name + ".json")).write_bytes(canonical(data))
         artifacts = sub["recipe"]
         hashes = {value for value in (artifacts["compressor_sha256"], artifacts["decompressor_sha256"]) if value}
         for artifact in hashes:
             url = f"https://raw.githubusercontent.com/{repo}/{sub['commit']}/artifacts/{artifact}"
-            download(url, directory / artifact, min(parent["total_bytes"], CORPUS_SIZE), artifact)
+            download(url, directory / artifact, max_artifact_bytes, artifact)
         source = download(f"https://codeload.github.com/{repo}/tar.gz/{sub['commit']}",
                           directory / "source.tar.gz", CORPUS_SIZE)
         (directory / "stage.json").write_bytes(canonical({"inputs": stamp, "sourceSha256": source}))

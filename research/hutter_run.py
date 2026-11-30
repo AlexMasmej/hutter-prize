@@ -57,7 +57,7 @@ def bind(path, dest, readonly=True):
     return ["--mount", f"type=bind,src={path.absolute()},dst={dest}" + (",readonly" if readonly else "")]
 
 
-def run_phase(env, cpu, work, mounts, program, options, log):
+def run_phase(env, cpu, work, mounts, program, options, log, *, wall_seconds=None):
     name = "rsi-hutter-" + uuid.uuid4().hex
     # libc tmpfile() opens /tmp during July preprocessing. Keep temporary
     # bytes on the same metered disk and out of the other phase's namespace.
@@ -72,7 +72,7 @@ def run_phase(env, cpu, work, mounts, program, options, log):
     for path, dest in mounts:
         args += bind(path, dest)
     args += ["--entrypoint", program, "sha256:" + env["image_sha256"], *options]
-    limit = 70_000 * 3600 / env["geekbench5_single_core"]
+    limit = wall_seconds if wall_seconds is not None else 70_000 * 3600 / env["geekbench5_single_core"]
     start = time.monotonic()
     try:
         with log.open("xb") as stream:
@@ -91,23 +91,10 @@ def command_profile(env, recipe):
     return ("comp9.exe", recipe["compress_options"], "archive9.exe" if recipe["format"]=="self-extracting" else "archive9.bhm", "data9")
 
 
-def signed_candidate(args):
+def measure_files(args, env, recipe, *, wall_seconds=None):
+    """Measure one pair of isolated executions without adjudicating its parent or eligibility."""
     require(platform.system() == "Linux" and platform.machine() == "x86_64" and os.getuid() != 0,
             "Run with a nonroot account on a dedicated native Linux x86-64 verifier")
-    runner_sha256 = runner_digest()
-    sub = validate_submission(strict_load(args.submission))
-    require(sub["benchmark_version"] == HUTTER_VERSION, "Expected Hutter submission")
-    recipe = sub["recipe"]
-    env = validate_environment(strict_load(args.environment))
-    parent = strict_load(args.parent) if args.parent else None
-    if sub["kind"] == "baseline":
-        require(parent is None, "Baseline does not take a parent")
-    else:
-        require(parent and parent["id"] == sub["parent_id"] and parent["mission_id"] == sub["mission_id"]
-                and parent["benchmark_version"] == HUTTER_VERSION and parent["verification"]["environment_sha256"] == digest(env),
-                "Parent must be an accepted Hutter record in the same environment")
-        if sub["kind"] == "replication":
-            require(parent["verification"]["recipe_sha256"] == digest(recipe), "Must reproduce the exact parent recipe")
     scratch = args.scratch.resolve(strict=True)
     fs = os.statvfs(scratch)
     require(fs.f_frsize * fs.f_blocks <= env["disk_limit_bytes"], "Use a dedicated filesystem no larger than the attested disk limit")
@@ -138,7 +125,7 @@ def signed_candidate(args):
         cl, dl = root / "compression.log", root / "decompression.log"
         exe, options, name, restored_name = command_profile(env, recipe)
         comp_time = run_phase(env, args.cpu, enc, [(corpus, "/work/enwik9"), (read_comp, "/work/"+exe)],
-                              "/work/"+exe, options, cl)
+                              "/work/"+exe, options, cl, wall_seconds=wall_seconds)
         archive = regular(enc / name)
         require(file_hash(archive) == recipe["archive_sha256"], "Produced archive differs from submission")
         archive.chmod(0o555)
@@ -147,7 +134,7 @@ def signed_candidate(args):
         if dec:
             program = "/work/decomp9.exe"
             mounts.append((read_dec, program))
-        decomp_time = run_phase(env, args.cpu, restore, mounts, program, recipe["decompress_options"], dl)
+        decomp_time = run_phase(env, args.cpu, restore, mounts, program, recipe["decompress_options"], dl, wall_seconds=wall_seconds)
         recovered_digest = compare_reconstruction(corpus, restore / restored_name)
         require(recovered_digest == env["dataset_sha256"], "Dataset differs from trusted policy")
         measurement = {"input_bytes": CORPUS_SIZE, "input_sha1": CORPUS_SHA1, "input_sha256": recovered_digest,
@@ -160,11 +147,30 @@ def signed_candidate(args):
             # Keep logs as evidence without allowing unbounded host copies.
             require(path.stat().st_size <= 16 * 1024 * 1024, "Run logs exceed publication size limit")
             shutil.copyfile(path, dest / path.name)
+    return measurement
+
+
+def signed_candidate(args):
+    sub = validate_submission(strict_load(args.submission))
+    require(sub["benchmark_version"] == HUTTER_VERSION, "Expected Hutter submission")
+    recipe = sub["recipe"]
+    env = validate_environment(strict_load(args.environment))
+    parent = strict_load(args.parent) if args.parent else None
+    if sub["kind"] == "baseline":
+        require(parent is None, "Baseline does not take a parent")
+    else:
+        require(parent and parent["id"] == sub["parent_id"] and parent["mission_id"] == sub["mission_id"]
+                and parent["benchmark_version"] == HUTTER_VERSION and parent["verification"]["environment_sha256"] == digest(env),
+                "Parent must be an accepted Hutter record in the same environment")
+        if sub["kind"] == "replication":
+            require(parent["verification"]["recipe_sha256"] == digest(recipe), "Must reproduce the exact parent recipe")
+    measurement = measure_files(args, env, recipe)
+    dest = args.out
     observation = {"submission": sub, "environment": env, "measurement": measurement, "parent_total_bytes": parent["total_bytes"] if parent else None,
                    "verified_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                    "review_checks": dict.fromkeys(sorted(CHECKS), False)}
     (dest / "observation.json").write_bytes(canonical(observation))
-    (dest / "run.json").write_bytes(canonical({"submission_id":digest(sub),"run_id":uuid.uuid4().hex,"runner_sha256":runner_sha256,
+    (dest / "run.json").write_bytes(canonical({"submission_id":digest(sub),"run_id":uuid.uuid4().hex,"runner_sha256":runner_digest(),
                                               "measurement_sha256":digest(measurement)}))
     return score(recipe, measurement["compressor_bytes"], measurement["decompressor_bytes"], measurement["archive_bytes"])
 

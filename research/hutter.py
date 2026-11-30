@@ -57,10 +57,14 @@ def validate_environment(env):
         fields.add("command_profile")
         require(env["command_profile"] == "cmix-enwik9-v1", "Unknown Hutter invocation profile")
     exact_keys(env, fields, "Hutter environment")
+    integer(env["geekbench5_single_core"], 1, 100_000, "Geekbench 5 single-core score")
+    return validate_runtime_limits(env)
+
+
+def validate_runtime_limits(env):
     for k in ("image_sha256", "dataset_sha256"):
         matches(env[k], SHA256, k)
     matches(env["cpu_model"], r"[\w ().@+/-]{2,100}", "CPU model")
-    integer(env["geekbench5_single_core"], 1, 100_000, "Geekbench 5 single-core score")
     integer(env["logical_cpus"], 1, 1, "CPU count")
     integer(env["memory_limit_bytes"], 1, 10_000_000_000, "memory limit")
     integer(env["disk_limit_bytes"], 1, 100_000_000_000, "disk limit")
@@ -68,7 +72,7 @@ def validate_environment(env):
     return env
 
 
-def measure(sub, env, m):
+def measure_artifacts(sub, env, m):
     exact_keys(m, ("input_bytes", "input_sha1", "input_sha256", "output_bytes", "output_sha256", "byte_identical",
                    "compressor_bytes", "decompressor_bytes", "archive_bytes", "archive_sha256",
                    "compressor_sha256", "decompressor_sha256", "compress_seconds", "decompress_seconds",
@@ -79,12 +83,17 @@ def measure(sub, env, m):
             m["input_sha256"] == m["output_sha256"] == env["dataset_sha256"] and m["byte_identical"] is True, "Lossless enwik9 reconstruction required")
     for k in ("archive_sha256", "compressor_sha256", "decompressor_sha256"):
         require(m[k] == sub["recipe"][k], "Artifact differs from submitted hash")
-    for k in ("compress_seconds", "decompress_seconds"):
-        number(m[k], 0.000001, 252_000_000, k)
-        require(m[k] * env["geekbench5_single_core"] < 70_000 * 3600, "Run exceeds per-program resource limit")
     for k in ("compression_log_sha256", "decompression_log_sha256"):
         matches(m[k], SHA256, k)
     return score(sub["recipe"], m["compressor_bytes"], m["decompressor_bytes"], m["archive_bytes"])
+
+
+def measure(sub, env, m):
+    total = measure_artifacts(sub, env, m)
+    for k in ("compress_seconds", "decompress_seconds"):
+        number(m[k], 0.000001, 252_000_000, k)
+        require(m[k] * env["geekbench5_single_core"] < 70_000 * 3600, "Run exceeds per-program resource limit")
+    return total
 
 
 def verify_hutter(bundle, policy):

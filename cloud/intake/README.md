@@ -44,3 +44,17 @@ python3 -m cloud.intake.candidate measure --stage "$STAGED_BUNDLE" --policy-sha2
 ```
 
 The worker retains the measured score, observation, and logs. Repeating a completed job returns its existing result. Both providers must produce independent evidence for any eventual scientific acceptance. Production needs a trusted dispatch trigger, a transfer of the pinned bundle to each isolated provider, and an evidence return path. This CLI has no signing key, reward publisher or payment operation.
+
+## Run a research trial against the July release
+
+The unsigned research path accepts a preliminary receipt naming the published reference digest above. A trusted staging host selects the runtime environment (image digest, CPU, RAM, disk limits and timing mode) separately from the candidate PR. The runner checks the published reference descriptor and corpus identity, runs compression and decompression in isolated containers, and compares every restored byte. If you supply an existing reference descriptor with `--reference`, it must exactly match the original July release.
+
+```sh
+python3 -m cloud.intake.research_trial stage --receipt receipt.json --environment environment.json --out /staging
+python3 -m cloud.intake.research_trial measure --stage "$STAGE_DIRECTORY" --stage-sha256 "$STAGE_SHA256" \
+  --corpus /data/enwik9 --scratch /scratch --out /research-results
+```
+
+Transfer the staged directory read-only to a disposable, credential-free Linux verifier and deliver the digest independently through the trusted dispatcher. The measurement command emits a research-only result path. Its JSON includes counted bytes, the difference from the published reference, artifact and corpus hashes, and `eligibleForPrize: false`. Measure only one candidate per machine at a time. The first command works while the separate Google Cloud reference replay is in progress. Signed parent verification and paid adjudication use the distinct commands above.
+
+For an uncalibrated research VM, specify integer `research_wall_seconds` in the operator environment in place of `geekbench5_single_core`. Both phases must individually finish within this bound (maximum 518400 seconds per phase). The trial records the actual durations and a null Geekbench score. The signed verifier continues to require its registered Geekbench score.
