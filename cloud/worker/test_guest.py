@@ -3,6 +3,7 @@ import ast
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 
@@ -10,6 +11,23 @@ DIR = Path(__file__).parent
 
 
 class WorkerBootstrapTest(unittest.TestCase):
+    def test_failure_diagnostics_emit_only_trusted_step_line_and_validated_identity(self):
+        script = (DIR / "guest.sh").read_text()
+        handler = script[script.index("role=unknown"):script.index("meta=http")]
+        with tempfile.TemporaryDirectory() as tmp:
+            serial = Path(tmp) / "serial"
+            # Simulate the tty stream and shutdown in an ordinary local shell.
+            handler = handler.replace(">/dev/ttyS0", '>>"$SERIAL"')
+            code = ("set -Eeuo pipefail\nsync() { :; }\nsystemctl() { :; }\nSERIAL=$1\n" +
+                    handler + "role=$'wrong\\nPAYLOAD'\nticket=$'bad\\nPAYLOAD'\nstep=run-smoke\nfalse\n")
+            guest = Path(tmp) / "guest.sh"
+            guest.write_text(code)
+            proc = subprocess.run(["bash", str(guest), str(serial)])
+            self.assertEqual(proc.returncode, 1)
+            lines = serial.read_text().splitlines()
+            self.assertEqual(lines, [f"HUTTER_WORKER_ERROR step=run-smoke line={len(code.splitlines())} rc=1",
+                                     "HUTTER_TRIAL_FAILED invalid invalid 1"])
+
     def test_all_shell_and_embedded_python_parses(self):
         for file in ("guest.sh", "build-image.sh"):
             script = (DIR / file).read_text()
