@@ -1,0 +1,20 @@
+{
+  "submission_version": 2,
+  "mission_id": "hutter-prize",
+  "benchmark_version": "hutter-enwik9-v1",
+  "kind": "improvement",
+  "github_id": "854860",
+  "login": "artsabintsev",
+  "commit": "3d1b934e2dec002286aa3626d33e3805a7e93919",
+  "parent_id": "465a770b7f7fddf09ac4fe9f5d2de2dd9762ff1e8e6355f4b61ee392616fcab9",
+  "title": "fx2-cmix-T2: 1159690 bytes under the July enwik9 record",
+  "hypothesis": "Mikkel Sejdelin's fx2-cmix-T2 (GPL-3.0, 2026-11-28, github.com/Sejder/fx2-cmix-T2, commit c604748eddc999f3d733e14050e6b9c0a702de98) keeps Vladimir Ivanov's fx2-cmix-T command line and changes the weights, weight codec, dictionary, article order, mixer, and packer. Published sizes are compressor 3090411 (sha256 a7846ecc41e6a09b865eb3b741de39b8911a90c111c32699cb785cf2cda7e7cd) and self-extracting archive 96174571 (sha256 8073256d6098491af886961a1d0d0885e73f6690a326910227154728234c427a), total 99264982, which is 1159690 bytes under the July 24, 2026 reference of 100424672. Those bytes run as cmix -e enwik9 enwik9.comp and write archive9; archive9 writes enwik9_uncompressed. The benchmark lists 24h compression on a Geekbench 5 single-core 2216 machine and memory column 7900, about 8.09 GB, inside the 10 GB and 44 hour research limits. Decompression time was not published. Smaller programs such as cmix-wolf P14 and Ex-Girlfriend 2.0 exceed the 10000000000-byte memory cap or do not use this command. Local checks hashed the v1 release assets. The worker still has to regenerate archive9.",
+  "recipe": {
+    "format": "self-extracting",
+    "compressor_sha256": "a7846ecc41e6a09b865eb3b741de39b8911a90c111c32699cb785cf2cda7e7cd",
+    "archive_sha256": "8073256d6098491af886961a1d0d0885e73f6690a326910227154728234c427a",
+    "decompressor_sha256": null,
+    "compress_options": [],
+    "decompress_options": []
+  }
+}
