@@ -60,11 +60,15 @@ gcloud compute instances create "$SMOKE" --project="$PROJECT" --zone="$ZONE" \
 
 The serial record `HUTTER_WORKER_SMOKE_RESULT <base64>` carries the measured test JSON for exactly 1,000,000,000 input bytes. The source and decoder are test fixtures. This test produces no reference score, submission, prize award, or calibration.
 
+On failure, the trusted guest emits `HUTTER_WORKER_ERROR step=<step> line=<line> rc=<code>` alongside the controller's failure marker. The line number refers to the baked revision of `guest.sh`. Raw program output stays inside the worker.
+
 ## Per-job handoff
 
 The Cloud Run controller reserves one trusted queue ticket, checks the current GitHub PR, and supplies its canonical SHA-256 as instance metadata. A short-lived prep VM with staging-prefix read access restores exact Cloud Storage generations to its dedicated job-data disk. Prep checks the receipts and byte digests and emits `HUTTER_STAGE_READY <ticket-sha> <stage-sha>`. It powers off before measurement. Candidate bytes are opaque data on this machine.
 
 The controller rechecks the PR and starts a disposable measurement VM with no service account and no external IP. It supplies the expected stage digest independently. The guest binds a read-only corpus and verified inputs into credential-free, network-disabled containers, runs as a nonroot UID, and checks the reconstructed corpus byte for byte. The serial channel carries only the trusted result object with `eligibleForPrize: false` or a bounded failure marker. Candidate stdout/stderr stay on the worker disk. The controller copies the validated research result to its generation-protected Cloud Storage ledger.
+
+Each phase retains a log of up to 16 MiB. Short logs preserve every byte. When the stream exceeds 16 MiB, the runner keeps the first 8 MiB, a truncation marker containing the full stream's byte count and SHA-256, and the most recent bytes that fit. The existing measurement fields hold the SHA-256 of each retained log. Worker images and the controller must use the same runner revision.
 
 ## Schedule reconciliation
 

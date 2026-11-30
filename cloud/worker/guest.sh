@@ -5,10 +5,15 @@ umask 077
 exec >>/var/log/hutter-trial-worker.log 2>&1
 role=unknown
 ticket=none
+step=metadata
+failed_line=0
 finish() {
   rc=$?
-  trap - EXIT
+  trap - EXIT ERR
   if (( rc != 0 )); then
+    case "$role" in prepare|measure|smoke|unknown) ;; *) role=invalid ;; esac
+    [[ $ticket == none || $ticket =~ ^[a-f0-9]{64}$ ]] || ticket=invalid
+    printf 'HUTTER_WORKER_ERROR step=%s line=%d rc=%d\n' "$step" "$failed_line" "$rc" >/dev/ttyS0
     printf 'HUTTER_TRIAL_FAILED %s %s %d\n' "$ticket" "$role" "$rc" >/dev/ttyS0
   fi
   sync
@@ -16,15 +21,17 @@ finish() {
   exit "$rc"
 }
 trap finish EXIT
+trap 'failed_line=$LINENO' ERR
 meta=http://metadata.google.internal/computeMetadata/v1
 get() { curl -fsS --retry 2 --max-time 10 -H 'Metadata-Flavor: Google' "$meta/instance/attributes/$1"; }
 role=$(get hutter-role)
 [[ $role == prepare || $role == measure || $role == smoke ]]
 cd /opt/hutter/app
 if [[ $role != smoke ]]; then
+  step=job-disk
   ticket=$(get hutter-ticket-sha)
   slot=$(get hutter-slot)
-  [[ $ticket =~ ^[a-f0-9]{64}$ && $slot == 01 ]]
+  [[ $ticket =~ ^[a-f0-9]{64}$ && $slot =~ ^0[1-3]$ ]]
   disk=/dev/disk/by-id/google-job-data
   for i in {1..30}; do [[ -b $disk ]] && break; sleep 1; done
   [[ -b $disk ]]
@@ -32,6 +39,7 @@ if [[ $role != smoke ]]; then
   mkdir -p "$mnt"
 fi
 if [[ $role == prepare ]]; then
+  step=prepare-disk
   bucket=$(get hutter-bucket)
   [[ $bucket =~ ^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$ && $(blockdev --getro "$disk") == 0 ]]
   format=$(lsblk -dn -o FSTYPE "$disk")
@@ -45,6 +53,7 @@ if [[ $role == prepare ]]; then
   mount -t ext4 -o nodev,nosuid,noexec "$disk" "$mnt"
   if [[ -f $mnt/ticket.sha ]]; then [[ $(cat "$mnt/ticket.sha") == "$ticket" ]]; fi
   printf '%s\n' "$ticket" > "$mnt/ticket.sha"
+  step=prepare-ticket
   python3 - "$bucket" "$slot" "$ticket" "$mnt/ticket.json" <<'PY'
 import sys
 from pathlib import Path
@@ -55,10 +64,12 @@ require(obj is not None and digest(obj)==sys.argv[3], "Missing or changed ticket
 Path(sys.argv[4]).write_bytes(canonical(obj))
 PY
   if [[ ! -d $mnt/stage ]]; then
+    step=restore-inputs
     python3 -m cloud.intake.prestage restore --ticket "$mnt/ticket.json" --ticket-sha256 "$ticket" --bucket "$bucket" \
       --environment /opt/hutter/environment.json --out "$mnt/stage"
   fi
   # Only opaque files created by the trusted restore command reside here.
+  step=publish-stage
   [[ -z $(find "$mnt/stage" ! -type f ! -type d -print -quit) ]]
   chmod 0755 "$mnt" "$mnt/stage"
   find "$mnt/stage" -type f -exec chmod 0444 -- {} +
@@ -69,9 +80,11 @@ PY
 fi
 
 # Enforce the credential-free contract independently of the launcher.
+step=check-credentials
 status=$(curl -sS --max-time 5 -H 'Metadata-Flavor: Google' -o /dev/null -w '%{http_code}' "$meta/instance/service-accounts/default/token")
 [[ $status == 404 ]]
 if [[ $role == measure ]]; then
+  step=mount-stage
   stage=$(get hutter-stage-sha)
   [[ $stage =~ ^[a-f0-9]{64}$ ]]
   # Hyperdisk Balanced has no RO attachment mode. Lock the disposable volume in the guest before the sandbox starts.
@@ -86,6 +99,7 @@ require(strict_load(sys.argv[1]) == strict_load("/opt/hutter/environment.json"),
 require(digest(strict_load(sys.argv[3])) == sys.argv[2], "Incorrect stage digest")
 PYCODE
 fi
+step=check-environment
 env_image=$(python3 - <<'PYCODE'
 from pathlib import Path
 from research.protocol import strict_load, require
@@ -95,15 +109,18 @@ require(env["cpu_model"] == cpu, "Staged CPU differs from this host")
 print("sha256:" + env["image_sha256"])
 PYCODE
 )
+step=start-docker
 systemctl start docker
 [[ $(docker image inspect --format '{{.Id}}' "$env_image") == "$env_image" ]]
 # Block all non-loopback guest traffic, including metadata access, before opaque code ever runs.
+step=deny-network
 iptables -I OUTPUT 1 ! -o lo -j REJECT
 iptables -I FORWARD 1 -j DROP
 if [[ -s /proc/net/if_inet6 ]]; then
   ip6tables -I OUTPUT 1 ! -o lo -j REJECT
   ip6tables -I FORWARD 1 -j DROP
 fi
+step=mount-scratch
 base=/var/lib/hutter-trial
 mkdir -p "$base"/{scratch,results}
 chmod 0755 "$base"
@@ -115,20 +132,25 @@ mount -o loop,nodev,nosuid "$base/scratch.img" "$base/scratch"
 chown hutter-run "$base/scratch"
 umask 022
 if [[ $role == smoke ]]; then
+  step=check-smoke-codec
   (cd /opt/hutter && sha256sum --check --status smoke-copy.sha256)
   read -r sha _ < /opt/hutter/smoke-copy.sha256
+  step=run-smoke
   result=$(runuser -u hutter-run -- python3 -m cloud.intake.smoke --codec /opt/hutter/smoke-copy \
     --codec-sha256 "$sha" --environment /opt/hutter/environment.json --corpus /opt/hutter/data/enwik9 \
     --scratch "$base/scratch" --out "$base/results/smoke")
+  step=publish-smoke
   [[ -f $result && $(realpath "$result") == "$base/results/smoke/"* ]]
   payload=$(base64 -w0 <"$result")
   [[ ${#payload} -lt 16384 ]]
   printf 'HUTTER_WORKER_SMOKE_RESULT %s\n' "$payload" >/dev/ttyS0
   exit 0
 fi
+step=run-research-trial
 result=$(runuser -u hutter-run -- python3 -m cloud.intake.research_trial measure --stage "$mnt/stage" \
   --stage-sha256 "$stage" --corpus /opt/hutter/data/enwik9 --scratch "$base/scratch" --out "$base/results" --cpu 0)
 # No candidate STDOUT or STDERR is forwarded to the serial evidence channel.
+step=publish-score
 python3 - "$result" "$base/results" "$ticket" "$stage" <<'PY'
 import base64, re, sys
 from pathlib import Path
