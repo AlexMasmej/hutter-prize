@@ -6,6 +6,7 @@ import json
 import math
 import os
 import platform
+import selectors
 import shutil
 import stat
 import subprocess
@@ -16,6 +17,9 @@ from pathlib import Path
 
 from .hutter import CHECKS, CORPUS_SHA1, CORPUS_SIZE, score, validate_environment
 from .protocol import HUTTER_VERSION, canonical, digest, require, strict_load, validate_submission
+
+
+LOG_LIMIT = 16 * 1024 * 1024
 
 
 def runner_digest():
@@ -57,6 +61,53 @@ def bind(path, dest, readonly=True):
     return ["--mount", f"type=bind,src={path.absolute()},dst={dest}" + (",readonly" if readonly else "")]
 
 
+def run_logged(args, log, timeout):
+    """Drain the child through its deadline, retaining exact small logs or a committed prefix and tail."""
+    deadline = time.monotonic() + timeout
+    first_bytes = LOG_LIMIT // 2
+    tail = bytearray(LOG_LIMIT - first_bytes)
+    full_hash = hashlib.sha256()
+    count = 0
+    with log.open("xb") as stream, selectors.DefaultSelector() as poll:
+        with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+            try:
+                poll.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not poll.select(remaining):
+                        raise subprocess.TimeoutExpired(args, timeout)
+                    block = os.read(proc.stdout.fileno(), min(64 * 1024, len(tail)))
+                    if not block:
+                        break
+                    full_hash.update(block)
+                    prefix = min(len(block), max(0, first_bytes - count))
+                    stream.write(block[:prefix])
+                    count += prefix
+                    rest = memoryview(block)[prefix:]
+                    if rest:
+                        pos = (count - first_bytes) % len(tail)
+                        end = min(len(rest), len(tail) - pos)
+                        tail[pos:pos + end] = rest[:end]
+                        tail[:len(rest) - end] = rest[end:]
+                        count += len(rest)
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+        if count <= LOG_LIMIT:
+            stream.write(memoryview(tail)[:max(0, count - first_bytes)])
+        else:
+            marker = f"\n[HUTTER_LOG_TRUNCATED total_bytes={count} sha256={full_hash.hexdigest()}]\n".encode("ascii")
+            stream.write(marker)
+            # The ring holds the most recent half. Leave room for the full-stream commitment.
+            retained = len(tail) - len(marker)
+            start = (count - first_bytes - retained) % len(tail)
+            end = min(retained, len(tail) - start)
+            stream.write(memoryview(tail)[start:start + end])
+            stream.write(memoryview(tail)[:retained - end])
+    return code
+
+
 def run_phase(env, cpu, work, mounts, program, options, log, *, wall_seconds=None):
     name = "rsi-hutter-" + uuid.uuid4().hex
     # libc tmpfile() opens /tmp during July preprocessing. Keep temporary
@@ -75,10 +126,9 @@ def run_phase(env, cpu, work, mounts, program, options, log, *, wall_seconds=Non
     limit = wall_seconds if wall_seconds is not None else 70_000 * 3600 / env["geekbench5_single_core"]
     start = time.monotonic()
     try:
-        with log.open("xb") as stream:
-            proc = subprocess.run(args, stdout=stream, stderr=subprocess.STDOUT, timeout=math.ceil(limit))
+        code = run_logged(args, log, math.ceil(limit))
         elapsed = time.monotonic() - start
-        require(proc.returncode == 0 and elapsed < limit, "Isolated phase failed or exceeded its time allowance")
+        require(code == 0 and elapsed < limit, "Isolated phase failed or exceeded its time allowance")
         return elapsed
     finally:
         subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=45)
@@ -142,10 +192,8 @@ def measure_files(args, env, recipe, *, wall_seconds=None):
                        "compressor_bytes": read_comp.stat().st_size, "decompressor_bytes": read_dec.stat().st_size if dec else 0,
                        "archive_bytes": archive.stat().st_size, "archive_sha256": file_hash(archive), "compressor_sha256": file_hash(read_comp),
                        "decompressor_sha256": file_hash(read_dec) if dec else None, "compress_seconds": comp_time, "decompress_seconds": decomp_time,
-                       "compression_log_sha256": file_hash(cl, 16*1024*1024), "decompression_log_sha256": file_hash(dl, 16*1024*1024)}
+                       "compression_log_sha256": file_hash(cl, LOG_LIMIT), "decompression_log_sha256": file_hash(dl, LOG_LIMIT)}
         for path in (cl, dl):
-            # Keep logs as evidence without allowing unbounded host copies.
-            require(path.stat().st_size <= 16 * 1024 * 1024, "Run logs exceed publication size limit")
             shutil.copyfile(path, dest / path.name)
     return measurement
 

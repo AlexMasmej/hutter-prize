@@ -24,7 +24,7 @@ jobs:
           git remote add origin https://github.com/AlexMasmej/hutter-prize.git
           git fetch -q --depth=1 origin "$TEST_SHA"
           git checkout -q --detach FETCH_HEAD
-          git fetch -q --depth=1 origin a4ed656316d8ab25478f103285fb779d8d391a30
+          git fetch -q --depth=1 origin 8ab74df9d5e12b9fab8ee53e3937f80533705957
       - name: Validate controller, installer and guest
         shell: bash
         run: |

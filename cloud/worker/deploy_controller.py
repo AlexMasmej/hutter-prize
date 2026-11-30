@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deploy the isolated, single-slot preliminary controller from an immutable Git revision."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -20,8 +21,10 @@ CIDR = "10.224.24.0/28"
 FIREWALL = "hutter-trial-isolated-egress"
 LOG_BUCKET = "hutter-trial-serial"
 SINK = "hutter-trial-serial"
-IMAGE = "hutter-worker-a4ed656316"
-BAKED_CODE = "a4ed656316d8ab25478f103285fb779d8d391a30"
+IMAGE = "hutter-worker-8ab74df9d5"
+BAKED_CODE = "8ab74df9d5e12b9fab8ee53e3937f80533705957"
+BAKED_RUNNER = "e7a75288e8bb13a2b44db378d33363ed4f2cea0f6b251bb3167e0526fdc038ff"
+REVIEW = None
 CONTROL = "hutter-trial-control"
 PREP = "hutter-trial-prep"
 TRIGGER = "hutter-intake-trigger"
@@ -44,6 +47,10 @@ def gc(args, *, allow_missing=False, parse=False):
     cmd = ["gcloud", *args, "--project=" + PROJECT, "--quiet"]
     if parse:
         cmd.append("--format=json")
+    if REVIEW is not None:
+        require(not parse, "Unexpected live lookup while rendering the local review")
+        REVIEW.append(cmd)
+        return ""
     # Metadata reads and IAM bindings can lag creation. Never retry an ambiguous insert after a transport failure.
     for attempt in range(7):
         process = subprocess.run(cmd, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -66,6 +73,9 @@ def gc(args, *, allow_missing=False, parse=False):
 
 def ensure(group, name, create_args, check, where=(), verb="describe"):
     args = group.split()
+    if REVIEW is not None:
+        gc([*args, "create", name, *where, *create_args])
+        return
     obj = gc([*args, verb, name, *where], allow_missing=True, parse=True)
     if obj is None:
         gc([*args, "create", name, *where, *create_args])
@@ -98,6 +108,9 @@ def member(name):
 
 
 def account(name):
+    if REVIEW is not None:
+        gc(["iam", "service-accounts", "create", name, "--display-name=" + OWNER + " " + name])
+        return
     obj = gc(["iam", "service-accounts", "describe", email(name)], allow_missing=True, parse=True)
     if not obj:
         gc(["iam", "service-accounts", "create", name, "--display-name=" + OWNER + " " + name])
@@ -201,6 +214,10 @@ def spec(revision, image_id, runtime, tmp):
         path = snapshot / p
         path.parent.mkdir(exist_ok=True, parents=True)
         path.write_bytes(data)
+    hashes = {name: hashlib.sha256((snapshot / "research" / name).read_bytes()).hexdigest()
+              for name in ("hutter_run.py", "hutter.py", "protocol.py")}
+    computed = hashlib.sha256(json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    require(computed == BAKED_RUNNER, "Packaged runner differs from the independently verified GCE worker")
     args = [PROJECT, BUCKET, email(CONTROL), email(PREP), IMAGE, image_id, "--image", runtime, "--subnet", SUBNET,
             "--firewall", FIREWALL, "--log-view", VIEW]
     body = subprocess.check_output([sys.executable, "-I", str(snapshot / "cloud/worker/controller_job.py"), *args])
@@ -284,13 +301,43 @@ def deploy(args):
         print("Deployed", JOB, args.revision, "with numeric worker image", args.image_id)
 
 
+def review(args):
+    from shutil import copyfile
+    global REVIEW
+    require(args.revision and args.runtime_image and args.image_id and args.out,
+            "plan requires --revision, --runtime-image, --image-id and a new --out directory")
+    output = Path(args.out)
+    output.mkdir(parents=True, exist_ok=False)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = spec(args.revision, args.image_id, args.runtime_image, Path(tmp))
+        copyfile(path, output / "cloud-run-job.json")
+    REVIEW = []
+    try:
+        network()
+        iam()
+        bind(["run", "jobs", "add-iam-policy-binding", JOB], TRIGGER, "roles/run.invoker", extra=["--region=" + REGION])
+        report = {"project": PROJECT, "zone": ZONE, "image": IMAGE, "imageId": args.image_id, "bakedRevision": BAKED_CODE,
+                  "runnerSha256": BAKED_RUNNER, "controllerRevision": args.revision, "lifetimeSlotCap": 1,
+                  "scheduler": {"interval": "*/10 * * * *", "timeZone": "Etc/UTC", "principal": email(TRIGGER),
+                                "uri": f"https://run.googleapis.com/v2/projects/{PROJECT}/locations/{REGION}/jobs/{JOB}:run"},
+                  "createOrBindOnDeployment": REVIEW}
+        (output / "infrastructure.json").write_text(json.dumps(report, indent=2) + "\n")
+    finally:
+        REVIEW = None
+    print("Local review files:", output / "cloud-run-job.json", output / "infrastructure.json")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=["network", "deploy"])
+    parser.add_argument("mode", choices=["plan", "network", "deploy"])
     parser.add_argument("--revision")
     parser.add_argument("--image-id")
     parser.add_argument("--runtime-image")
+    parser.add_argument("--out", help="New local directory for plan results")
     args = parser.parse_args()
+    if args.mode == "plan":
+        review(args)
+        return
     project = gc(["projects", "describe", PROJECT], parse=True)
     require(str(project["projectNumber"]) == NUMBER, "Unexpected GCP project number")
     if args.mode == "network":
