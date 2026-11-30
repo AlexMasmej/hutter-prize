@@ -1,0 +1,104 @@
+# Publishes only normalized replay milestones from the verifier's restricted log view.
+main:
+  steps:
+    - initialize:
+        assign:
+          - project: ${sys.get_env("GOOGLE_CLOUD_PROJECT_ID")}
+          - instance: ${sys.get_env("INSTANCE_ID")}
+          - view: ${"projects/" + project + "/locations/global/buckets/_Default/views/" + sys.get_env("LOG_VIEW")}
+          - url: ${"https://storage.googleapis.com/upload/storage/v1/b/" + sys.get_env("STATUS_BUCKET") + "/o"}
+          - deadline: ${double(sys.get_env("STOP_EPOCH"))}
+    - query:
+        try:
+          call: http.post
+          args:
+            url: https://logging.googleapis.com/v2/entries:list
+            auth:
+              type: OAuth2
+            body:
+              resourceNames: ${[view]}
+              filter: ${"resource.labels.instance_id=\"" + instance + "\" AND textPayload:\"RSI_FULL_\""}
+              orderBy: timestamp asc
+              pageSize: 1000
+          result: response
+        retry: ${http.default_retry}
+    - reset:
+        assign:
+          - phase: starting
+          - archive: false
+          - restored: false
+          - compared: false
+          - success: false
+          - failed: false
+          - last: null
+          - score: null
+    - parse:
+        for:
+          value: entry
+          in: ${default(map.get(response.body, "entries"), [])}
+          steps:
+            - inspect:
+                assign:
+                  - line: ${default(map.get(entry, "textPayload"), "")}
+                  - last: ${entry.timestamp}
+                  - archive: ${archive or text.match_regex(line, "RSI_FULL_OUTPUT phase=encode seconds=[0-9]+ bytes=96996198 sha256=2d368eb6df0da26432e7c19718df96caabcd597afb52d9065d351054305e5c6e")}
+                  - restored: ${restored or text.match_regex(line, "RSI_FULL_OUTPUT phase=decode seconds=[0-9]+ bytes=1000000000 sha256=159b85351e5f76e60cbe32e04c677847a9ecba3adc79addab6f4c6c7aa3744bc")}
+                  - compared: ${compared or text.match_regex(line, "RSI_FULL_BYTE_COMPARISON_PASS counted_bytes=100424672")}
+                  - success: ${success or text.match_regex(line, "RSI_FULL_END rc=0[^0-9]")}
+                  - failed: ${failed or text.match_regex(line, "RSI_FULL_PHASE_FAILED|RSI_FULL_END rc=[1-9]")}
+            - stage:
+                switch:
+                  - condition: ${text.match_regex(line, "phase=decode")}
+                    assign:
+                      - phase: decompressing
+                  - condition: ${text.match_regex(line, "phase=encode")}
+                    assign:
+                      - phase: compressing
+                  - condition: ${text.match_regex(line, "phase=probe")}
+                    assign:
+                      - phase: checking_runtime
+    - verdict:
+        switch:
+          - condition: ${archive and restored and compared and success and not failed}
+            assign:
+              - phase: reproduced
+              - score: 100424672
+          - condition: ${failed or sys.now() >= deadline}
+            assign:
+              - phase: failed
+          - condition: ${last != null and sys.now() - time.parse(last) > 3600}
+            assign:
+              - phase: stalled
+    - report:
+        assign:
+          - snapshot:
+              benchmark: enwik9
+              run: ${instance}
+              phase: ${phase}
+              referenceBytes: 100424672
+              measuredBytes: ${score}
+              lastWorkerEvent: ${last}
+              checkedAt: ${time.format(sys.now())}
+    - publish:
+        try:
+          call: http.post
+          args:
+            url: ${url}
+            query:
+              uploadType: media
+              name: reference-v3.json
+            headers:
+              Content-Type: application/json
+            auth:
+              type: OAuth2
+            body: ${json.encode_to_string(snapshot)}
+        retry: ${http.default_retry}
+    - done:
+        switch:
+          - condition: ${phase == "failed" or phase == "reproduced"}
+            return: ${snapshot}
+    - wait_for_worker:
+        call: sys.sleep
+        args:
+          seconds: 120
+        next: query
