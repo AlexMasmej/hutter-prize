@@ -22,6 +22,8 @@ Independent reproductions can be shared in a **Baseline reproduction** issue. Pu
 
 ## Prize submissions
 
+For preliminary review, open a non-draft pull request with your candidate manifest. The [candidate intake guide](cloud/intake/README.md) lists the manifest path, required fields and reference digest. Prize eligibility requires a separate verified run.
+
 Research collaboration is open. Prize intake is pending an approved baseline, pinned environment and durable submission queue. Opening an issue or pull request does not enter the prize queue or establish priority. When intake opens, submissions must beat the standing official record at submission, reproduce all 1,000,000,000 original bytes and meet the benchmark resource and packaging rules. A tie does not qualify.
 
 ## Publishing the PNP winner on Google Cloud
