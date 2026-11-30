@@ -13,10 +13,7 @@ from research.protocol import canonical, digest, exact_keys, number, require, st
 DOMAIN = "hutter-research-trial-v1"
 
 
-def inputs(row, descriptor, env):
-    sub = candidate.received_submission(row)
-    require(canonical(descriptor) == canonical(hutter_baseline.reference()), "Incorrect July reference descriptor")
-    require(sub["parent_id"] == digest(descriptor), "Expected the published research reference as parent")
+def validate_environment(env):
     if isinstance(env, dict) and "research_wall_seconds" in env:
         exact_keys(env, {"research_wall_seconds", "image_sha256", "dataset_sha256", "cpu_model", "platform",
                          "logical_cpus", "memory_limit_bytes", "disk_limit_bytes", "command_profile"}, "research runtime")
@@ -26,6 +23,13 @@ def inputs(row, descriptor, env):
         hutter.validate_environment(env)
     require(env["dataset_sha256"] == hutter_baseline.CORPUS_SHA256 and env.get("command_profile") == "cmix-enwik9-v1",
             "Research environment must pin enwik9 and its published command profile")
+
+
+def inputs(row, descriptor, env):
+    sub = candidate.received_submission(row)
+    require(canonical(descriptor) == canonical(hutter_baseline.reference()), "Incorrect July reference descriptor")
+    require(sub["parent_id"] == digest(descriptor), "Expected the published research reference as parent")
+    validate_environment(env)
     stamp = {"domain": DOMAIN, "receipt": digest(row), "reference": digest(descriptor), "environment": digest(env),
              "runner": hutter_run.runner_digest()}
     return sub, stamp
