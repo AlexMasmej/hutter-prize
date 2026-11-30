@@ -59,12 +59,16 @@ def bind(path, dest, readonly=True):
 
 def run_phase(env, cpu, work, mounts, program, options, log):
     name = "rsi-hutter-" + uuid.uuid4().hex
+    # libc tmpfile() opens /tmp during July preprocessing. Keep temporary
+    # bytes on the same metered disk and out of the other phase's namespace.
+    phase_tmp = work.parent / (work.name + "-tmp")
+    phase_tmp.mkdir(mode=0o700)
     args = ["docker", "run", "--rm", "--pull=never", "--log-driver=none", "--name", name,
             "--platform=linux/amd64", "--runtime=runc", "--network=none", "--read-only", "--cap-drop=ALL",
             "--security-opt=no-new-privileges", "--pids-limit=64", "--cpuset-cpus", str(cpu), "--cpus=1",
             "--memory", str(env["memory_limit_bytes"]), "--memory-swap", str(env["memory_limit_bytes"]),
             "--ipc=none", "--env", "NVIDIA_VISIBLE_DEVICES=void", "--user", f"{os.getuid()}:{os.getgid()}",
-            "--workdir", "/work", *bind(work, "/work", False)]
+            "--workdir", "/work", *bind(work, "/work", False), *bind(phase_tmp, "/tmp", False)]
     for path, dest in mounts:
         args += bind(path, dest)
     args += ["--entrypoint", program, "sha256:" + env["image_sha256"], *options]
