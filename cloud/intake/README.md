@@ -24,3 +24,23 @@ gcloud scheduler jobs create http hutter-candidate-intake --project="$PROJECT" -
 ```
 
 An empty scan writes a cursor and emits an examined count of zero. Run the offline validation and retry tests with `python3 -m unittest cloud.intake.test_collector`.
+
+## Stage and measure a candidate
+
+Commit the Linux compressor to `artifacts/<compressor_sha256>` at the source commit specified in the manifest. A split submission with a distinct decompressor also needs `artifacts/<decompressor_sha256>`. The verifier generates the archive afresh. It treats the binary and source archive as opaque downloads on the staging host.
+
+The dispatch service takes its policy digest from operator configuration, the parent bundle from the accepted record store, and a received manifest from the private intake store. A preliminary reference digest can identify the research target during preparation. To dispatch, the manifest must name the actual accepted record ID. The two enrolled replay providers and coordinator named in the pinned policy must have signed that record.
+
+```sh
+python3 -m cloud.intake.candidate stage --receipt receipt.json --policy policy.json \
+  --policy-sha256 "$POLICY_DIGEST" --parent-bundle accepted-parent.json --out /staging
+```
+
+The staging command verifies the signed parent and rechecks the live PR before and after fetching its artifacts. It outputs the stage directory and digest. Copy that directory onto a dedicated, credential-free Linux verifier through the trusted operator. Supply the policy digest and stage digest through the trusted job configuration. The offline worker needs the pinned Docker image, the exact enwik9 corpus, a supported nonroot account, OpenSSL 3, and a scratch filesystem within the policy's disk limit.
+
+```sh
+python3 -m cloud.intake.candidate measure --stage "$STAGED_BUNDLE" --policy-sha256 "$POLICY_DIGEST" \
+  --stage-sha256 "$STAGE_DIGEST" --corpus /data/enwik9 --scratch /scratch --out /evidence
+```
+
+The worker retains the measured score, observation, and logs. Repeating a completed job returns its existing result. Both providers must produce independent evidence for any eventual scientific acceptance. Production needs a trusted dispatch trigger, a transfer of the pinned bundle to each isolated provider, and an evidence return path. This CLI has no signing key, reward publisher or payment operation.
