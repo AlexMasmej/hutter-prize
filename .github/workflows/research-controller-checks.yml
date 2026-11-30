@@ -1,0 +1,35 @@
+name: Research controller checks
+on:
+  pull_request:
+    paths:
+      - cloud/worker/**
+      - cloud/intake/**
+      - research/**
+      - .github/workflows/research-controller-checks.yml
+  push:
+    branches: [codex/hutter-controller-deploy]
+permissions: {}
+jobs:
+  test:
+    env:
+      TEST_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fetch public source without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q .
+          git remote add origin https://github.com/AlexMasmej/hutter-prize.git
+          git fetch -q --depth=1 origin "$TEST_SHA"
+          git checkout -q --detach FETCH_HEAD
+          git fetch -q --depth=1 origin 8ab74df9d5e12b9fab8ee53e3937f80533705957
+      - name: Validate controller, installer and guest
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha256sum cloud/worker/deploy_controller.py
+          python3 -m py_compile cloud/worker/{controller,controller_job,deploy_controller}.py
+          python3 -m unittest -v cloud.worker.test_deploy_controller cloud.worker.test_controller cloud.worker.test_guest \
+            cloud.intake.test_candidate cloud.intake.test_collector cloud.intake.test_prestage cloud.intake.test_research_trial

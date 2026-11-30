@@ -8,7 +8,7 @@ import re
 import zipfile
 
 
-def job(project, bucket, account, prep_account, image_name, image_id, image, subnet):
+def job(project, bucket, account, prep_account, image_name, image_id, image, subnet, firewall="hutter-trial-offline-egress", log_view=None):
     if not re.search(r"@sha256:[0-9a-f]{64}$", image):
         raise ValueError("Pin the Python container by digest")
     if not re.fullmatch(r"[1-9][0-9]{0,19}", image_id):
@@ -27,7 +27,9 @@ def job(project, bucket, account, prep_account, image_name, image_id, image, sub
             zip_file.writestr(info, path.read_bytes())
     code = base64.b64encode(archive.getvalue()).decode()
     variables = {"HUTTER_PROJECT": project, "HUTTER_INTAKE_BUCKET": bucket, "HUTTER_PREP_SA": prep_account,
-                 "HUTTER_IMAGE": image_name, "HUTTER_IMAGE_ID": image_id, "HUTTER_SUBNET": subnet}
+                 "HUTTER_IMAGE": image_name, "HUTTER_IMAGE_ID": image_id, "HUTTER_SUBNET": subnet, "HUTTER_FIREWALL": firewall}
+    if log_view:
+        variables["HUTTER_LOG_VIEW"] = log_view
     for pos in range(0, len(code), 24000):
         variables[f"HUTTER_APP_{pos // 24000:03}"] = code[pos:pos + 24000]
     start = ("import base64,io,os,runpy,sys,tempfile,zipfile; "
@@ -48,6 +50,8 @@ if __name__ == "__main__":
         parser.add_argument(arg)
     parser.add_argument("--image", required=True)
     parser.add_argument("--subnet", default="default")
+    parser.add_argument("--firewall", default="hutter-trial-offline-egress")
+    parser.add_argument("--log-view")
     args = parser.parse_args()
     print(json.dumps(job(args.project, args.bucket, args.service_account, args.prep_account, args.image_name,
-                         args.image_id, args.image, args.subnet), indent=2))
+                         args.image_id, args.image, args.subnet, args.firewall, args.log_view), indent=2))

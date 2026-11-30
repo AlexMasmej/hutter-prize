@@ -52,7 +52,7 @@ printf '#!/bin/sh\nexec /opt/hutter/app/cloud/worker/guest.sh\n' > "$BUILD-guest
 gcloud compute instances create "$SMOKE" --project="$PROJECT" --zone="$ZONE" \
   --machine-type=n4d-highmem-2 --image="$IMAGE" --image-project="$PROJECT" \
   --boot-disk-type=hyperdisk-balanced --boot-disk-size=100GB --no-service-account --no-scopes \
-  --network-interface=network=default,nic-type=GVNIC,no-address --tags=hutter-trial-offline \
+  --network-interface=subnet=hutter-trial-private,nic-type=GVNIC,no-address --tags=hutter-trial-offline \
   --metadata-from-file=startup-script="$BUILD-guest-entry.sh" \
   --metadata='hutter-role=smoke,enable-oslogin=true,block-project-ssh-keys=true,serial-port-logging-enable=true' \
   --max-run-duration=1h --instance-termination-action=STOP --no-restart-on-failure
@@ -70,24 +70,32 @@ The controller rechecks the PR and starts a disposable measurement VM with no se
 
 Each phase retains a log of up to 16 MiB. Short logs preserve every byte. When the stream exceeds 16 MiB, the runner keeps the first 8 MiB, a truncation marker containing the full stream's byte count and SHA-256, and the most recent bytes that fit. The existing measurement fields hold the SHA-256 of each retained log. Worker images and the controller must use the same runner revision.
 
-## Schedule reconciliation
+## Deploy the isolated controller
 
-Enable Private Google Access on the prep subnet, and add the isolated measurement tag's VPC egress deny. Use a dedicated prep service account with only object-read access to `hutter/intake/v1/staging/v1/`. The controller gets staging ticket read, worker-ledger object read/create, selected Compute instance/disk/image/network permissions, serial Cloud Logging read, and `iam.serviceAccounts.actAs` on the prep account alone. Use a separate scheduler identity with only Run Invoker on this job.
+From a trusted checkout in Cloud Shell, provision the dedicated network before launching the smoke VM. The smoke and measurement VMs use `hutter-trial-private` in `us-east1` with tag `hutter-trial-offline`, gVNIC, and no external address.
 
 ```sh
-REGION=us-east1
-gcloud compute networks subnets update "$SUBNET" --region="$REGION" --enable-private-ip-google-access
-gcloud compute firewall-rules create hutter-trial-offline-egress --network="$NETWORK" \
-  --direction=EGRESS --priority=0 --action=DENY --rules=all --destination-ranges=0.0.0.0/0 \
-  --target-tags=hutter-trial-offline
-IMAGE_ID=$(gcloud compute images describe "$IMAGE" --format='value(id)')
-python3 -m cloud.worker.controller_job "$PROJECT" "$BUCKET" "$CONTROLLER_SA" "$PREP_SA" "$IMAGE" "$IMAGE_ID" \
-  --image "$PYTHON_IMAGE_BY_DIGEST" --subnet "$SUBNET" > /tmp/hutter-research-controller.json
-gcloud run jobs replace /tmp/hutter-research-controller.json --region="$REGION" --project="$PROJECT"
-gcloud run jobs execute hutter-research-controller --region="$REGION" --project="$PROJECT" --wait
-gcloud scheduler jobs create http hutter-research-controller --location="$REGION" --project="$PROJECT" \
-  --schedule='*/10 * * * *' --http-method=POST --oauth-service-account-email="$SCHEDULER_SA" \
-  --uri="https://run.googleapis.com/v2/projects/$PROJECT/locations/$REGION/jobs/hutter-research-controller:run"
+python3 cloud/worker/deploy_controller.py network
 ```
 
-An empty queue yields `idle` without provisioning disks or VMs. The first lifetime slot uses at most one active VM, capped at one hour of prep and 96 hours of measurement. A successful, failed, or superseded terminal record consumes the slot. The 8 GiB handoff and 24/100 GiB boot disks remain available for evidence and incur storage charges until removed. A further lifetime slot requires a deliberate budget change.
+The local review mode accepts an immutable controller commit, the numeric image ID for `hutter-worker-8ab74df9d5`, and a digest-qualified Python image. It renders the Cloud Run job, IAM grants, network, firewall, and serial log routing into a new directory without running gcloud. It checks the runner SHA-256 against `e7a75288e8bb13a2b44db378d33363ed4f2cea0f6b251bb3167e0526fdc038ff`.
+
+```sh
+REV=$(git rev-parse HEAD)
+python3 cloud/worker/deploy_controller.py plan --revision "$REV" --image-id "$IMAGE_ID" \
+  --runtime-image "$RUN_IMAGE" --out /tmp/hutter-one-slot-review
+```
+
+After the baked image is READY and the smoke run has passed, supply its independently verified numeric image ID and the full reviewed controller commit. The installer reads the pinned Python runtime from the deployed staging job in `us-east4`. An explicit `--runtime-image` accepts a digest-qualified replacement. The code embedded in the Cloud Run job comes from Git objects for the specified commit. The installer verifies its shared verifier code against the revision inside the GCE image.
+
+```sh
+REV=$(git rev-parse HEAD)
+python3 -m unittest cloud.worker.test_controller
+python3 cloud/worker/deploy_controller.py deploy --revision "$REV" --image-id "$IMAGE_ID"
+```
+
+It checks ownership and service identities before changing a pre-existing Run job or Scheduler. A paused schedule leaves deployment paused.
+
+The installer creates dedicated runtime identities and a private IPv4 VPC with Private Google Access. A priority-zero firewall rule denies measurement egress. The controller can use one frozen image, one subnet, and the prep account. Existing VM and disk permissions are conditioned on the two VM names and three disks in the trial. It can create VMs and disks in the project. That creation authority remains a project-level financial capability. The controller receives a log view restricted by a sink to serial records of the two trial VMs, read access to the ticket and slot state, and create-only publication to the slot ledger. The installer grants its scheduling identity invocation access on this job alone. The Cloud administrator retains responsibility for separately granted or inherited roles, including any existing grants on the chosen identities. The evidence bucket must use uniform bucket-level access.
+
+A successful installation runs a read-only preflight under the actual controller identity. It reads the ticket and ledger, checks the image, subnet and firewall, looks up the named VM and disk resources, and queries the dedicated serial log view. It prints the execution ID and observed queue state before enabling ten-minute reconciliation. The first real ticket exercises Compute creation and guest execution. An empty queue yields `idle` without allocating compute or disks. Slot 01 allows up to one hour of preparation and 96 hours of measurement. The 10 GiB handoff disk and 24/100 GiB boot disks remain available for evidence and incur storage charges until removed. Each Hyperdisk uses 3,000 provisioned IOPS and 140 MiB/s. The terminal record cannot be overwritten by the controller.

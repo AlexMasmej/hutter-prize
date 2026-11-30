@@ -134,6 +134,30 @@ class ControllerTests(TestCase):
         with self.assertRaisesRegex(ValueError, "prepared stage"):
             c.result_score(self.ticket, self.sha, "0"*64, encode(score))
 
+    def test_first_execution_validates_read_only_access(self):
+        cloud = Mock()
+        cloud.log_resource = "projects/example/locations/us-east1/buckets/hutter-trial-serial/views/_AllLogs"
+        self.assertEqual(c.preflight(self.store, cloud), {"state": "idle", "preflight": "read-only", "lifetimeSlotCap": 1})
+        cloud.checked_image.assert_called_once()
+        self.assertEqual([call.args[0] for call in cloud.checked_network.call_args_list], ["prepare", "measure"])
+        self.assertEqual(cloud.get.call_count, 5)
+        self.assertEqual(cloud.api.call_args.args[1]["resourceNames"], [cloud.log_resource])
+        cloud.insert.assert_not_called()
+        cloud.detach.assert_not_called()
+
+    def test_provider_serial_log_line_endings_and_restricted_view(self):
+        cloud = c.Compute(self.store, *self.params, firewall="hutter-trial-isolated-egress",
+                          log_view="projects/example-project/locations/us-east1/buckets/hutter-trial-serial/views/_AllLogs")
+        ready = "HUTTER_STAGE_READY " + "a" * 64 + " " + "b" * 64
+        failed = "HUTTER_TRIAL_FAILED " + "a" * 64 + " prepare 2"
+        cloud.api = Mock(return_value={"entries": [
+            {"textPayload": r"boot\r\n" + ready + r"\n" + failed + r"\r\nshutdown"},
+            {"textPayload": "other\r\n" + ready + "\r\n"}]})
+        self.assertEqual(cloud.markers({"id": "765"}), {ready, failed})
+        self.assertEqual(cloud.api.call_args.args[1]["resourceNames"], [cloud.log_resource])
+        disk = cloud.disk_body(self.sha)
+        self.assertEqual((disk["sizeGb"], disk["provisionedIops"], disk["provisionedThroughput"]), ("10", "3000", "140"))
+
     def test_deterministic_job_and_network_check(self):
         args = ("test-project", "bucket", "controller", "prep", "worker", "123", "python@sha256:"+"b"*64, "default")
         self.assertEqual(job(*args), job(*args))

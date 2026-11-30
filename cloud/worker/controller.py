@@ -32,15 +32,18 @@ def labels(sha, role):
 
 
 class Compute:
-    def __init__(self, store, project, image, image_id, prep_account, subnet):
+    def __init__(self, store, project, image, image_id, prep_account, subnet, firewall="hutter-trial-offline-egress", log_view=None):
         require(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project), "Invalid project ID")
-        for name in (subnet, image):
+        for name in (subnet, image, firewall):
             require(re.fullmatch(r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", name), "Invalid Compute resource name")
         require(re.fullmatch(r"[1-9][0-9]{0,19}", image_id), "Use the numeric baked image ID")
         require(re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]@" + re.escape(project) + r"\.iam\.gserviceaccount\.com", prep_account),
                 "Expected the dedicated prep service account from this project")
         self.store, self.project, self.image_id = store, project, image_id
         self.prep_account, self.subnet = prep_account, subnet
+        self.firewall = firewall
+        require(log_view is None or re.fullmatch(r"projects/" + re.escape(project) + r"/locations/[a-z0-9-]+/buckets/[a-z0-9_-]+/views/_AllLogs", log_view), "Invalid project log view")
+        self.log_resource = log_view or "projects/" + project
         self.root = f"https://compute.googleapis.com/compute/v1/projects/{project}"
         self.zone = f"{self.root}/zones/{ZONE}"
         self.image = f"{self.root}/global/images/{image}"
@@ -78,7 +81,7 @@ class Compute:
         if role == "prepare":
             require(subnet.get("privateIpGoogleAccess") is True, "Private Google Access is required for staging")
         else:
-            rule = self.api(self.root + "/global/firewalls/hutter-trial-offline-egress")
+            rule = self.api(self.root + "/global/firewalls/" + self.firewall)
             require(rule["network"] == subnet["network"] and rule["direction"] == "EGRESS" and rule["priority"] == 0
                     and not rule.get("disabled") and not rule.get("allowed")
                     and "hutter-trial-offline" in rule.get("targetTags", [])
@@ -87,7 +90,8 @@ class Compute:
                     "Missing offline measurement firewall rule")
 
     def disk_body(self, sha):
-        return {"name": DATA, "sizeGb": "8", "type": f"{self.zone}/diskTypes/hyperdisk-balanced", "labels": labels(sha, "data")}
+        return {"name": DATA, "sizeGb": "10", "provisionedIops": "3000", "provisionedThroughput": "140",
+                "type": f"{self.zone}/diskTypes/hyperdisk-balanced", "labels": labels(sha, "data")}
 
     def vm_body(self, role, sha, stage=None):
         prep = role == "prepare"
@@ -109,7 +113,8 @@ class Compute:
                                "instanceTerminationAction": "STOP", "provisioningModel": "STANDARD"},
                 "disks": [{"interface": "NVME", "boot": True, "type": "PERSISTENT", "autoDelete": False,
                            "initializeParams": {"sourceImage": self.image, "diskName": name + "-boot", "diskSizeGb": str(size),
-                                                "diskType": f"{self.zone}/diskTypes/hyperdisk-balanced", "labels": labels(sha, role)}},
+                                                "diskType": f"{self.zone}/diskTypes/hyperdisk-balanced", "provisionedIops": "3000",
+                                                "provisionedThroughput": "140", "labels": labels(sha, role)}},
                           {"deviceName": "job-data", "interface": "NVME", "type": "PERSISTENT", "mode": "READ_WRITE",
                            "source": f"{self.zone}/disks/{DATA}", "autoDelete": False}]}
 
@@ -135,7 +140,7 @@ class Compute:
     def markers(self, vm):
         instance_id = vm["id"]
         require(re.fullmatch(r"[1-9][0-9]{0,19}", instance_id), "Unexpected GCE instance ID")
-        request = {"resourceNames": ["projects/" + self.project], "orderBy": "timestamp desc", "pageSize": 100,
+        request = {"resourceNames": [self.log_resource], "orderBy": "timestamp desc", "pageSize": 100,
                    "filter": (f'resource.type="gce_instance" AND resource.labels.zone="{ZONE}" AND resource.labels.instance_id="{instance_id}" '
                               'AND log_id("serialconsole.googleapis.com/serial_port_1_output") '
                               'AND ("HUTTER_STAGE_READY" OR "HUTTER_TRIAL_RESULT" OR "HUTTER_TRIAL_FAILED")')}
@@ -144,6 +149,8 @@ class Compute:
             data = self.api("https://logging.googleapis.com/v2/entries:list", request)
             for row in data.get("entries", []):
                 payload = row.get("textPayload", row.get("jsonPayload", {}).get("message", ""))
+                # Provider entries can preserve CR/LF as two literal characters instead of line delimiters.
+                payload = payload.replace(r"\r\n", "\n").replace(r"\n", "\n").replace(r"\r", "\n")
                 lines.update(s.strip() for s in payload.splitlines() if s.strip().startswith("HUTTER_"))
             if not data.get("nextPageToken"):
                 return lines
@@ -185,6 +192,23 @@ def result_score(ticket, sha, stage, encoded):
     require(type(out["totalBytes"]) is int and type(out["bytesBelowReference"]) is int
             and total == out["totalBytes"] and ref["value"] - total == out["bytesBelowReference"], "Score arithmetic mismatch")
     return out
+
+
+def preflight(store, cloud):
+    """Check actual read-side IAM from the deployed identity without allocating or starting resources."""
+    ticket = store.get(QUEUE)
+    store.get(PREFIX + "outcome.json")
+    cloud.checked_image()
+    cloud.checked_network("prepare")
+    cloud.checked_network("measure")
+    cloud.get("disks", DATA)
+    for name in NAMES.values():
+        cloud.get("instances", name)
+        cloud.get("disks", name + "-boot")
+    cloud.api("https://logging.googleapis.com/v2/entries:list", {
+        "resourceNames": [cloud.log_resource], "pageSize": 1,
+        "filter": 'resource.type="gce_instance" AND log_id("serialconsole.googleapis.com/serial_port_1_output")'})
+    return {"state": "idle" if ticket is None else "queued", "preflight": "read-only", "lifetimeSlotCap": 1}
 
 
 def tick(store, cloud, check_live=prestage.check_live, now=None):
@@ -284,5 +308,9 @@ def tick(store, cloud, check_live=prestage.check_live, now=None):
 if __name__ == "__main__":
     env = os.environ
     store = prestage.Store(env["HUTTER_INTAKE_BUCKET"])
-    cloud = Compute(store, env["HUTTER_PROJECT"], env["HUTTER_IMAGE"], env["HUTTER_IMAGE_ID"], env["HUTTER_PREP_SA"], env["HUTTER_SUBNET"])
-    print(json.dumps({"state": tick(store, cloud), "lifetimeSlotCap": 1}))
+    cloud = Compute(store, env["HUTTER_PROJECT"], env["HUTTER_IMAGE"], env["HUTTER_IMAGE_ID"], env["HUTTER_PREP_SA"], env["HUTTER_SUBNET"],
+                    env.get("HUTTER_FIREWALL", "hutter-trial-offline-egress"), env.get("HUTTER_LOG_VIEW"))
+    if env.get("HUTTER_READ_ONLY_PREFLIGHT") == "1":
+        print(json.dumps(preflight(store, cloud)))
+    else:
+        print(json.dumps({"state": tick(store, cloud), "lifetimeSlotCap": 1}))
